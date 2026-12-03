@@ -123,6 +123,26 @@ struct BuiltInMicrophoneCaptureTests {
         #expect(BuiltInMicrophoneCapture.builtInMicrophone(in: [headset, virtual]) == nil)
     }
 
+    @Test func prefersAWirelessMicReceiverOverTheBuiltInMicrophone() {
+        let headset = AudioDeviceInfo(id: 1, uid: "headset", name: "AirPods")
+        let virtual = AudioDeviceInfo(id: 2, uid: "MiRemoteV2ch_UID", name: "MiRemoteV 2ch")
+        let builtIn = AudioDeviceInfo(id: 3, uid: "BuiltInMicrophoneDevice", name: "MacBook Pro Microphone")
+        let receiver = AudioDeviceInfo(
+            id: 4,
+            uid: "AppleUSBAudioEngine:DJI Technology Co., Ltd.:Wireless Mic Rx:ABC:1",
+            name: "Wireless Mic Rx"
+        )
+        let renamedReceiver = AudioDeviceInfo(id: 5, uid: receiver.uid, name: "Desk Mic")
+
+        #expect(BuiltInMicrophoneCapture.microphoneCandidates(in: [headset, builtIn, receiver, virtual])
+            == [receiver, builtIn])
+        #expect(BuiltInMicrophoneCapture.microphoneCandidates(in: [headset, builtIn, virtual]) == [builtIn])
+        #expect(BuiltInMicrophoneCapture.microphoneCandidates(in: [receiver, virtual]) == [receiver])
+        #expect(BuiltInMicrophoneCapture.microphoneCandidates(in: [renamedReceiver, builtIn])
+            == [renamedReceiver, builtIn])
+        #expect(BuiltInMicrophoneCapture.microphoneCandidates(in: [headset, virtual]).isEmpty)
+    }
+
     @Test func acceptsOnlyFloat32PCM() {
         func format(_ id: AudioFormatID, bits: UInt32, flags: AudioFormatFlags, rate: Double = 48_000) -> AudioStreamBasicDescription {
             var format = AudioStreamBasicDescription()

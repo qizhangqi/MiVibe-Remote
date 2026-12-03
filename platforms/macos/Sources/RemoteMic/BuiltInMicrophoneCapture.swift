@@ -2,9 +2,10 @@ import AVFoundation
 import CoreAudio
 import Foundation
 
-/// Captures the Mac's physical built-in microphone explicitly, independent of
-/// the system default input. This prevents a connected Bluetooth headset or the
-/// MiRemoteV virtual device from becoming the idle passthrough source.
+/// Captures a physical microphone explicitly, independent of the system default
+/// input: a DJI wireless microphone receiver while one is plugged in, otherwise
+/// the Mac's built-in microphone. This prevents a connected Bluetooth headset or
+/// the MiRemoteV virtual device from becoming the idle passthrough source.
 ///
 /// The device is read with a CoreAudio IOProc, the same way
 /// StableVirtualAudioOutput writes MiRemoteV 2ch. AVCaptureSession, used
@@ -44,6 +45,7 @@ final class BuiltInMicrophoneCapture {
     var onStateChange: ((State) -> Void)?
 
     private static let builtInMicrophoneUID = "BuiltInMicrophoneDevice"
+    private static let wirelessMicReceiverName = "Wireless Mic Rx"
 
     private let queue = DispatchQueue(
         label: "com.mivibe.remote.builtin-microphone",
@@ -125,19 +127,27 @@ final class BuiltInMicrophoneCapture {
 
     // MARK: - Device (on `queue`)
 
+    /// Starts the best microphone that will start, trying them in priority order.
     private func startDevice() {
-        let inputDevices = CoreAudioDeviceCatalog.inputDevices()
-        guard let device = Self.builtInMicrophone(in: inputDevices) else {
+        let candidates = Self.microphoneCandidates(in: CoreAudioDeviceCatalog.inputDevices())
+        guard !candidates.isEmpty else {
             state = .deviceUnavailable
             AppLogger.shared.write("AUDIO BUILTIN_CAPTURE failed reason=device_unavailable")
             return
         }
+        for device in candidates where start(device) {
+            return
+        }
+    }
+
+    /// On failure sets `state`, logs, and returns false.
+    private func start(_ device: AudioDeviceInfo) -> Bool {
         guard let format = CoreAudioDeviceCatalog.inputStreamFormat(for: device.id),
               Self.isSupported(format)
         else {
             state = .failed(message: "麦克风格式不受支持")
-            AppLogger.shared.write("AUDIO BUILTIN_CAPTURE failed reason=unsupported_format")
-            return
+            AppLogger.shared.write("AUDIO BUILTIN_CAPTURE failed reason=unsupported_format device=\(device.name)")
+            return false
         }
 
         let sampleRate = format.mSampleRate
@@ -152,18 +162,18 @@ final class BuiltInMicrophoneCapture {
         guard createStatus == noErr, let procID else {
             state = .failed(message: "无法建立采集通道")
             AppLogger.shared.write(
-                "AUDIO BUILTIN_CAPTURE failed reason=create_ioproc error=\(createStatus)"
+                "AUDIO BUILTIN_CAPTURE failed reason=create_ioproc error=\(createStatus) device=\(device.name)"
             )
-            return
+            return false
         }
         let startStatus = AudioDeviceStart(device.id, procID)
         guard startStatus == noErr else {
             AudioDeviceDestroyIOProcID(device.id, procID)
             state = .failed(message: "采集会话未运行")
             AppLogger.shared.write(
-                "AUDIO BUILTIN_CAPTURE failed reason=start_device error=\(startStatus)"
+                "AUDIO BUILTIN_CAPTURE failed reason=start_device error=\(startStatus) device=\(device.name)"
             )
-            return
+            return false
         }
 
         deviceID = device.id
@@ -174,6 +184,7 @@ final class BuiltInMicrophoneCapture {
             "AUDIO BUILTIN_CAPTURE started device=\(device.name) " +
                 "rate=\(Int(sampleRate)) channels=\(format.mChannelsPerFrame)"
         )
+        return true
     }
 
     private func stopDevice() {
@@ -185,19 +196,25 @@ final class BuiltInMicrophoneCapture {
         self.ioProcID = nil
     }
 
-    /// The device list changed: let go of a microphone that went away, and
-    /// pick it up again when it comes back.
+    /// The device list changed: move to the best microphone now present, so a
+    /// receiver that is plugged in takes over and one that goes away hands back
+    /// to the built-in microphone.
     private func reconcileDevices() {
         guard startRequested else { return }
+        let inputDevices = CoreAudioDeviceCatalog.inputDevices()
         if let deviceID {
-            guard !CoreAudioDeviceCatalog.inputDevices().contains(where: { $0.id == deviceID }) else {
-                return
-            }
+            guard Self.microphoneCandidates(in: inputDevices).first?.id != deviceID else { return }
+            let reason = inputDevices.contains { $0.id == deviceID } ? "better_device" : "device_removed"
             stopDevice()
-            state = .deviceUnavailable
-            AppLogger.shared.write("AUDIO BUILTIN_CAPTURE stopped reason=device_removed")
-        } else if state == .deviceUnavailable {
+            AppLogger.shared.write("AUDIO BUILTIN_CAPTURE stopped reason=\(reason)")
             startDevice()
+            return
+        }
+        switch state {
+        case .deviceUnavailable, .failed:
+            startDevice()
+        default:
+            break
         }
     }
 
@@ -261,6 +278,16 @@ final class BuiltInMicrophoneCapture {
     }
 
     // MARK: - Pure helpers
+
+    /// Passthrough sources, best first: a DJI wireless microphone receiver
+    /// (matched by name or UID), then the built-in microphone.
+    static func microphoneCandidates(in inputDevices: [AudioDeviceInfo]) -> [AudioDeviceInfo] {
+        let receiver = inputDevices.first {
+            $0.name.localizedCaseInsensitiveContains(wirelessMicReceiverName) ||
+                $0.uid.localizedCaseInsensitiveContains(wirelessMicReceiverName)
+        }
+        return [receiver, builtInMicrophone(in: inputDevices)].compactMap { $0 }
+    }
 
     static func builtInMicrophone(in inputDevices: [AudioDeviceInfo]) -> AudioDeviceInfo? {
         inputDevices.first { $0.uid == builtInMicrophoneUID } ?? inputDevices.first {
