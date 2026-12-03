@@ -143,6 +143,56 @@ struct BuiltInMicrophoneCaptureTests {
         #expect(BuiltInMicrophoneCapture.microphoneCandidates(in: [headset, virtual]).isEmpty)
     }
 
+    @Test func silenceTripsOnceAfterTheLimitAndSoundResetsTheRun() {
+        var detector = SilenceDetector(limitFrames: 1_500)
+        func silent() -> Bool { detector.feed(frames: 512, hasSignal: false) }
+
+        #expect(detector.isWatching)
+        #expect(!silent())
+        #expect(!silent())
+        let trippedOnSound = detector.feed(frames: 512, hasSignal: true)
+        #expect(!trippedOnSound) // sound restarts the run
+        #expect(detector.silentFrames == 0)
+        #expect(!silent())
+        #expect(!silent())
+        #expect(silent()) // 1_536 frames
+        #expect(!silent()) // only once
+        #expect(detector.tripped)
+        #expect(!detector.isWatching)
+    }
+
+    @Test func aDisabledSilenceDetectorNeverTrips() {
+        var detector = SilenceDetector(limitFrames: 0)
+        #expect(!detector.isWatching)
+        for _ in 0..<5 {
+            let tripped = detector.feed(frames: 48_000, hasSignal: false)
+            #expect(!tripped)
+        }
+    }
+
+    @Test func signalIsAnyNonZeroSampleInAnyBuffer() {
+        let zeros = [Float](repeating: 0, count: 256)
+        var quiet = zeros
+        quiet[255] = -0.000_01
+        withBufferList([zeros, zeros], channelsPerBuffer: [1, 1]) { list in
+            #expect(!BuiltInMicrophoneCapture.hasSignal(list))
+        }
+        withBufferList([zeros, quiet], channelsPerBuffer: [1, 1]) { list in
+            #expect(BuiltInMicrophoneCapture.hasSignal(list))
+        }
+        // Two channels in opposite phase average to zero but are sound.
+        withBufferList([[0.2, -0.2, 0.1, -0.1]], channelsPerBuffer: [2]) { list in
+            #expect(BuiltInMicrophoneCapture.hasSignal(list))
+        }
+        withBufferList([[0, .nan, 0, 0]], channelsPerBuffer: [1]) { list in
+            #expect(!BuiltInMicrophoneCapture.hasSignal(list))
+        }
+        let list = AudioBufferList.allocate(maximumBuffers: 1)
+        defer { free(list.unsafeMutablePointer) }
+        list[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: 64, mData: nil)
+        #expect(!BuiltInMicrophoneCapture.hasSignal(list))
+    }
+
     @Test func acceptsOnlyFloat32PCM() {
         func format(_ id: AudioFormatID, bits: UInt32, flags: AudioFormatFlags, rate: Double = 48_000) -> AudioStreamBasicDescription {
             var format = AudioStreamBasicDescription()
