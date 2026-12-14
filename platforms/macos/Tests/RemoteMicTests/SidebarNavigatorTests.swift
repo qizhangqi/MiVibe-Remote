@@ -78,6 +78,28 @@ struct SidebarNavigatorTests {
         #expect(SidebarNavigator.sidebarLimit(window: .zero) == nil)
     }
 
+    /// Doubao Work retitles its window up to about 1.2 s after a press; on 12-14
+    /// presses faster than that pressed the same task twice.
+    @Test func quickPressesContinueFromTheTaskPressedLast() {
+        let tasks = [
+            entry("每周文档整理 1 归档对话 更多", 8, 462, 224, 27),
+            entry("AI工具文档/代码权限调研及方案对比 归档对话 更多", 8, 489, 224, 27),
+            entry("杂事回答 归档对话 更多", 8, 516, 224, 27),
+        ]
+        // The window still shows task 0 while task 1, pressed last, loads.
+        #expect(SidebarNavigator.startIndex(in: tasks, shown: 0, pressedTitle: tasks[1].title) == 1)
+        #expect(SidebarNavigator.startIndex(in: tasks, shown: 0, pressedTitle: nil) == 0)
+        // Opening a task can drop its unread count; then the window has caught up.
+        #expect(SidebarNavigator.startIndex(in: tasks, shown: 0, pressedTitle: "每周文档整理 2 归档对话 更多") == 0)
+
+        let doubao = PresetApplication.doubaoWork.bundleIdentifier
+        let pressed = SidebarNavigator.Pressed(app: doubao, title: tasks[1].title, at: 10_000_000_000)
+        #expect(SidebarNavigator.recentlyPressedTitle(pressed, app: doubao, now: 11_900_000_000) == tasks[1].title)
+        #expect(SidebarNavigator.recentlyPressedTitle(pressed, app: doubao, now: 12_000_000_000) == nil)
+        #expect(SidebarNavigator.recentlyPressedTitle(pressed, app: PresetApplication.grokBot.bundleIdentifier, now: 10_500_000_000) == nil)
+        #expect(SidebarNavigator.recentlyPressedTitle(nil, app: doubao, now: 10_500_000_000) == nil)
+    }
+
     @Test func taskKeysUseTheSidebarInGrokAndKeysElsewhere() {
         var routed: [(String, Bool)] = []
         var posted = 0
