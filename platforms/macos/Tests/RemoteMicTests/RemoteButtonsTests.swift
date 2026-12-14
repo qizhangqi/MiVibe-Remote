@@ -26,6 +26,7 @@ struct RemoteButtonsTests {
             "Safari": "com.apple.Safari",
             "Zed": "dev.zed.Zed",
             "豆包工作": "com.work.pc.doubao",
+            "Grok Bot": "com.anysphere.sand",
         ])
         #expect(Set(ButtonAction.allCases.compactMap(\.presetApplication)) == Set(PresetApplication.allCases))
     }
@@ -63,8 +64,66 @@ struct RemoteButtonsTests {
         #expect(applicationActions.count == PresetApplication.allCases.count)
         #expect(applicationActions.allSatisfy { !$0.allowsRepeat })
         #expect(!ButtonAction.cyclePreset.allowsRepeat)
+        #expect(!ButtonAction.cycleAIApps.allowsRepeat)
         #expect(ButtonAction.scrollUp.allowsRepeat)
         #expect(ButtonAction.scrollDown.allowsRepeat)
+    }
+
+    @Test func aiAppCycleFollowsTheChosenOrder() {
+        #expect(AIAppCycle.order == [.claude, .grokBot, .codex, .doubaoWork, .chromeBeta])
+        #expect(ButtonAction.cycleAIApps.displayName == "轮换打开 AI App")
+    }
+
+    @Test func aiAppCycleMovesToTheNextRunningAppAndWraps() {
+        let all = Set(AIAppCycle.order.map(\.bundleIdentifier))
+        let id = { (application: PresetApplication) in application.bundleIdentifier }
+
+        #expect(AIAppCycle.next(frontmost: id(.claude), running: all) == .grokBot)
+        #expect(AIAppCycle.next(frontmost: id(.codex), running: all) == .doubaoWork)
+        #expect(AIAppCycle.next(frontmost: id(.chromeBeta), running: all) == .claude)
+        // Not in the order (or nothing frontmost): start from the first.
+        #expect(AIAppCycle.next(frontmost: "com.apple.finder", running: all) == .claude)
+        #expect(AIAppCycle.next(frontmost: nil, running: all) == .claude)
+    }
+
+    @Test func aiAppCycleSkipsAppsThatAreNotRunning() {
+        let id = { (application: PresetApplication) in application.bundleIdentifier }
+        let running = Set([id(.claude), id(.codex), "com.apple.finder"])
+
+        #expect(AIAppCycle.next(frontmost: id(.claude), running: running) == .codex)
+        #expect(AIAppCycle.next(frontmost: id(.codex), running: running) == .claude)
+        // The frontmost app in the order need not be running for the lookup.
+        #expect(AIAppCycle.next(frontmost: id(.grokBot), running: running) == .codex)
+        #expect(AIAppCycle.next(frontmost: "com.apple.finder", running: [id(.doubaoWork)]) == .doubaoWork)
+        #expect(AIAppCycle.next(frontmost: id(.claude), running: [id(.claude)]) == .claude)
+        #expect(AIAppCycle.next(frontmost: id(.claude), running: ["com.apple.finder"]) == nil)
+    }
+
+    @Test func cycleAIAppsOpensTheNextRunningApplication() {
+        var opened: [PresetApplication] = []
+        let opener: KeyboardInjector.ApplicationOpener = { _, application, completion in
+            opened.append(application)
+            completion(nil)
+        }
+        let url: (String) -> URL? = { _ in URL(fileURLWithPath: "/Applications/Any.app") }
+
+        #expect(KeyboardInjector.send(
+            .cycleAIApps,
+            applicationURL: url,
+            applicationOpener: opener,
+            frontmostBundleIdentifier: { PresetApplication.codex.bundleIdentifier },
+            runningBundleIdentifiers: { Set(AIAppCycle.order.map(\.bundleIdentifier)) },
+            accessibilityTrusted: { false }
+        ))
+        #expect(KeyboardInjector.send(
+            .cycleAIApps,
+            applicationURL: url,
+            applicationOpener: opener,
+            frontmostBundleIdentifier: { "com.apple.finder" },
+            runningBundleIdentifiers: { ["com.apple.finder"] },
+            accessibilityTrusted: { false }
+        ))
+        #expect(opened == [.doubaoWork])
     }
 
     @Test func scrollActionsPostNativeWheelDeltas() {

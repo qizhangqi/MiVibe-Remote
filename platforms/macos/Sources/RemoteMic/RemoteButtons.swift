@@ -236,6 +236,7 @@ enum PresetApplication: String, CaseIterable, Identifiable {
     case safari
     case zed
     case doubaoWork
+    case grokBot
 
     var id: String { rawValue }
 
@@ -257,6 +258,7 @@ enum PresetApplication: String, CaseIterable, Identifiable {
         case .safari: return "Safari"
         case .zed: return "Zed"
         case .doubaoWork: return "豆包工作"
+        case .grokBot: return "Grok Bot"
         }
     }
 
@@ -278,6 +280,8 @@ enum PresetApplication: String, CaseIterable, Identifiable {
         case .safari: return "com.apple.Safari"
         case .zed: return "dev.zed.Zed"
         case .doubaoWork: return "com.work.pc.doubao"
+        // The locally installed "Grok Bot" client ships under this identifier.
+        case .grokBot: return "com.anysphere.sand"
         }
     }
 
@@ -288,6 +292,21 @@ enum PresetApplication: String, CaseIterable, Identifiable {
                 .map { _ in application.bundleIdentifier }
         })
         return identifiers
+    }
+}
+
+/// Order used by the 轮换打开 AI App action.
+enum AIAppCycle {
+    static let order: [PresetApplication] = [.claude, .grokBot, .codex, .doubaoWork, .chromeBeta]
+
+    /// From an app in the order, move to the next running one (wrapping);
+    /// from any other app, go to the first running one. Apps that are not
+    /// running are skipped rather than launched.
+    static func next(frontmost: String?, running: Set<String>) -> PresetApplication? {
+        let start = order.firstIndex { $0.bundleIdentifier == frontmost }.map { $0 + 1 } ?? 0
+        return (0..<order.count)
+            .map { order[(start + $0) % order.count] }
+            .first { running.contains($0.bundleIdentifier) }
     }
 }
 
@@ -311,6 +330,7 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     case playPause
     case customShortcut
     case cyclePreset
+    case cycleAIApps
     case openRemoteMic
     case openCodex
     case openWorkBuddy
@@ -327,6 +347,7 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     case openSafari
     case openZed
     case openDoubaoWork
+    case openGrokBot
 
     var id: String { rawValue }
 
@@ -351,6 +372,7 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
         case .playPause: return "播放 / 暂停"
         case .customShortcut: return "自定义快捷键"
         case .cyclePreset: return "循环切换预设"
+        case .cycleAIApps: return "轮换打开 AI App"
         case .openRemoteMic: return "打开 MiVibe Remote"
         case .openCodex: return "打开 Codex"
         case .openWorkBuddy: return "打开 WorkBuddy"
@@ -367,6 +389,7 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
         case .openSafari: return "打开 Safari"
         case .openZed: return "打开 Zed"
         case .openDoubaoWork: return "打开豆包工作"
+        case .openGrokBot: return "打开 Grok Bot"
         }
     }
 
@@ -388,12 +411,13 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
         case .openSafari: return .safari
         case .openZed: return .zed
         case .openDoubaoWork: return .doubaoWork
+        case .openGrokBot: return .grokBot
         default: return nil
         }
     }
 
     var allowsRepeat: Bool {
-        presetApplication == nil && self != .cyclePreset
+        presetApplication == nil && self != .cyclePreset && self != .cycleAIApps
     }
 
     static func pickerActions(
