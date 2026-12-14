@@ -53,28 +53,60 @@ enum SidebarNavigator {
         return (tasks, current)
     }
 
+    /// The entry pressed last. The app shows it only once it has loaded it
+    /// (Doubao Work takes up to about 1.2 s), so a press within `pressedHold`
+    /// continues from it instead of pressing it again.
+    struct Pressed: Equatable {
+        let app: String
+        let title: String
+        let at: UInt64  // uptime nanoseconds
+    }
+    static let pressedHold: UInt64 = 2_000_000_000
+
+    static func recentlyPressedTitle(_ pressed: Pressed?, app: String, now: UInt64) -> String? {
+        guard let pressed, pressed.app == app, now - pressed.at < pressedHold else { return nil }
+        return pressed.title
+    }
+
+    /// Where to step from: the entry pressed last while it is still in the list,
+    /// else the one the app shows as open.
+    static func startIndex(in entries: [Entry], shown: Int, pressedTitle: String?) -> Int {
+        pressedTitle.flatMap { title in entries.firstIndex { $0.title == title } } ?? shown
+    }
+
+    /// Presses run one at a time, so `lastPressed` is only touched on this queue.
+    private static let queue = DispatchQueue(label: "SidebarNavigator", qos: .userInitiated)
+    private static var lastPressed: Pressed?
+
     /// Returns false when the app is not one this navigator handles.
     static func navigate(bundleIdentifier: String, forward: Bool) -> Bool {
         guard handles(bundleIdentifier),
               let pid = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
                   .first?.processIdentifier
         else { return false }
-        DispatchQueue.global(qos: .userInitiated).async {
+        queue.async {
             let start = DispatchTime.now().uptimeNanoseconds
-            let result = pressNeighbour(pid: pid, bundleIdentifier: bundleIdentifier, forward: forward)
-            let ms = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+            let (result, pressedTitle) = pressNeighbour(
+                pid: pid, bundleIdentifier: bundleIdentifier, forward: forward,
+                lastPressedTitle: recentlyPressedTitle(lastPressed, app: bundleIdentifier, now: start)
+            )
+            let end = DispatchTime.now().uptimeNanoseconds
+            if let pressedTitle { lastPressed = Pressed(app: bundleIdentifier, title: pressedTitle, at: end) }
             AppLogger.shared.write(
-                "TASK NAV action=\(forward ? "nextTask" : "previousTask") app=\(bundleIdentifier) via=sidebar result=\(result) ms=\(ms)"
+                "TASK NAV action=\(forward ? "nextTask" : "previousTask") app=\(bundleIdentifier) via=sidebar result=\(result) ms=\((end - start) / 1_000_000)"
             )
         }
         return true
     }
 
-    private static func pressNeighbour(pid: pid_t, bundleIdentifier: String, forward: Bool) -> String {
+    /// Returns the log result and, when an entry was pressed, its title.
+    private static func pressNeighbour(
+        pid: pid_t, bundleIdentifier: String, forward: Bool, lastPressedTitle: String?
+    ) -> (String, String?) {
         let app = AXUIElementCreateApplication(pid)
         // Electron builds its web accessibility tree only when a client asks.
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        guard let window = attribute(app, kAXFocusedWindowAttribute) else { return "no_window" }
+        guard let window = attribute(app, kAXFocusedWindowAttribute) else { return ("no_window", nil) }
         let isGrok = bundleIdentifier == PresetApplication.grokBot.bundleIdentifier
         // Grok's open-bot heading sits mid-window, so only Doubao can skip the right side.
         let (elements, visited) = collect(
@@ -93,15 +125,19 @@ enum SidebarNavigator {
                 windowTitle: attribute(window as! AXUIElement, kAXTitleAttribute) as? String ?? ""
             )
         }
-        guard let sidebar else { return "not_found visited=\(visited)" }
-        guard let target = neighbour(of: sidebar.current, count: sidebar.entries.count, forward: forward) else {
-            return "at_end visited=\(visited)"
+        guard let sidebar else { return ("not_found visited=\(visited)", nil) }
+        let from = startIndex(in: sidebar.entries, shown: sidebar.current, pressedTitle: lastPressedTitle)
+        let note = from == sidebar.current ? "" : " from=last_press"
+        guard let target = neighbour(of: from, count: sidebar.entries.count, forward: forward) else {
+            return ("at_end\(note) visited=\(visited)", nil)
         }
         let entry = sidebar.entries[target]
-        guard let element = elements.first(where: { $0.entry == entry })?.element else { return "not_found visited=\(visited)" }
+        guard let element = elements.first(where: { $0.entry == entry })?.element else {
+            return ("not_found visited=\(visited)", nil)
+        }
         let pressed = AXUIElementPerformAction(element, kAXPressAction as CFString)
-        let outcome = pressed == .success ? "pressed \(target + 1)/\(sidebar.entries.count)" : "press_failed \(pressed.rawValue)"
-        return "\(outcome) visited=\(visited)"
+        guard pressed == .success else { return ("press_failed \(pressed.rawValue) visited=\(visited)", nil) }
+        return ("pressed \(target + 1)/\(sidebar.entries.count)\(note) visited=\(visited)", entry.title)
     }
 
     private struct Found {
