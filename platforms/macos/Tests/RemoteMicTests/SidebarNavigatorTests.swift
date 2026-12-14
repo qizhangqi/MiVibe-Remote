@@ -62,6 +62,22 @@ struct SidebarNavigatorTests {
         #expect(SidebarNavigator.doubaoSidebar(links: links, windowTitle: "豆包工作") == nil)
     }
 
+    /// Doubao Work's window on 12-13: 1444 wide at x 178; tasks at x 186, the
+    /// chat from about x 420 and the open document from about x 860.
+    @Test func doubaoWalkSkipsOnlyWholeSubtreesRightOfTheSidebar() throws {
+        let limit = try #require(SidebarNavigator.sidebarLimit(window: CGRect(x: 178, y: 44, width: 1444, height: 1119)))
+        #expect(SidebarNavigator.isRightOfSidebar(CGRect(x: 860, y: 44, width: 760, height: 1119), limit: limit))
+        #expect(SidebarNavigator.isRightOfSidebar(CGRect(x: 420, y: 44, width: 440, height: 1119), limit: limit))
+        #expect(!SidebarNavigator.isRightOfSidebar(CGRect(x: 186, y: 489, width: 224, height: 27), limit: limit))
+        // Containers that start at the left edge span the sidebar too.
+        #expect(!SidebarNavigator.isRightOfSidebar(CGRect(x: 178, y: 44, width: 1444, height: 1119), limit: limit))
+        // No frame: never skipped.
+        #expect(!SidebarNavigator.isRightOfSidebar(.zero, limit: limit))
+        // Grok walks everything (no limit).
+        #expect(!SidebarNavigator.isRightOfSidebar(CGRect(x: 860, y: 44, width: 760, height: 1119), limit: nil))
+        #expect(SidebarNavigator.sidebarLimit(window: .zero) == nil)
+    }
+
     @Test func taskKeysUseTheSidebarInGrokAndKeysElsewhere() {
         var routed: [(String, Bool)] = []
         var posted = 0

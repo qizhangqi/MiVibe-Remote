@@ -60,9 +60,11 @@ enum SidebarNavigator {
                   .first?.processIdentifier
         else { return false }
         DispatchQueue.global(qos: .userInitiated).async {
+            let start = DispatchTime.now().uptimeNanoseconds
             let result = pressNeighbour(pid: pid, bundleIdentifier: bundleIdentifier, forward: forward)
+            let ms = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
             AppLogger.shared.write(
-                "TASK NAV action=\(forward ? "nextTask" : "previousTask") app=\(bundleIdentifier) via=sidebar result=\(result)"
+                "TASK NAV action=\(forward ? "nextTask" : "previousTask") app=\(bundleIdentifier) via=sidebar result=\(result) ms=\(ms)"
             )
         }
         return true
@@ -73,9 +75,14 @@ enum SidebarNavigator {
         // Electron builds its web accessibility tree only when a client asks.
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         guard let window = attribute(app, kAXFocusedWindowAttribute) else { return "no_window" }
-        let elements = collect(in: window as! AXUIElement)
+        let isGrok = bundleIdentifier == PresetApplication.grokBot.bundleIdentifier
+        // Grok's open-bot heading sits mid-window, so only Doubao can skip the right side.
+        let (elements, visited) = collect(
+            in: window as! AXUIElement,
+            skippingRightOf: isGrok ? nil : sidebarLimit(window: frame(of: window as! AXUIElement))
+        )
         let sidebar: (entries: [Entry], current: Int)?
-        if bundleIdentifier == PresetApplication.grokBot.bundleIdentifier {
+        if isGrok {
             sidebar = grokSidebar(
                 buttons: elements.filter { $0.role == kAXButtonRole }.map(\.entry),
                 headings: elements.filter { $0.role == "AXHeading" }.map(\.entry.title)
@@ -86,14 +93,15 @@ enum SidebarNavigator {
                 windowTitle: attribute(window as! AXUIElement, kAXTitleAttribute) as? String ?? ""
             )
         }
-        guard let sidebar else { return "not_found" }
+        guard let sidebar else { return "not_found visited=\(visited)" }
         guard let target = neighbour(of: sidebar.current, count: sidebar.entries.count, forward: forward) else {
-            return "at_end"
+            return "at_end visited=\(visited)"
         }
         let entry = sidebar.entries[target]
-        guard let element = elements.first(where: { $0.entry == entry })?.element else { return "not_found" }
+        guard let element = elements.first(where: { $0.entry == entry })?.element else { return "not_found visited=\(visited)" }
         let pressed = AXUIElementPerformAction(element, kAXPressAction as CFString)
-        return pressed == .success ? "pressed \(target + 1)/\(sidebar.entries.count)" : "press_failed \(pressed.rawValue)"
+        let outcome = pressed == .success ? "pressed \(target + 1)/\(sidebar.entries.count)" : "press_failed \(pressed.rawValue)"
+        return "\(outcome) visited=\(visited)"
     }
 
     private struct Found {
@@ -102,8 +110,21 @@ enum SidebarNavigator {
         let entry: Entry
     }
 
+    /// Sidebar entries start at the window's left edge (Doubao's at about +8 pt)
+    /// and the panes beside them at about +240 pt, whatever the window's width.
+    static func sidebarLimit(window: CGRect) -> CGFloat? {
+        window.width > 0 ? window.minX + 120 : nil
+    }
+
+    /// Whole subtrees right of the sidebar (chat, open document) are not walked.
+    /// An element without a frame is always walked.
+    static func isRightOfSidebar(_ frame: CGRect, limit: CGFloat?) -> Bool {
+        guard let limit else { return false }
+        return frame.width > 0 && frame.minX >= limit
+    }
+
     /// Breadth-first walk of the window, keeping only titled buttons, links and headings.
-    private static func collect(in window: AXUIElement) -> [Found] {
+    private static func collect(in window: AXUIElement, skippingRightOf limit: CGFloat?) -> (found: [Found], visited: Int) {
         let names = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXPositionAttribute,
                      kAXSizeAttribute, kAXChildrenAttribute] as CFArray
         var queue = [window]
@@ -116,17 +137,27 @@ enum SidebarNavigator {
             guard AXUIElementCopyMultipleAttributeValues(element, names, [], &values) == .success,
                   let list = values as? [AnyObject], list.count == 6
             else { continue }
-            if let children = list[5] as? [AXUIElement] { queue.append(contentsOf: children) }
-            guard let role = list[0] as? String, ["AXButton", "AXLink", "AXHeading"].contains(role) else { continue }
-            let title = (list[1] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (list[2] as? String) ?? ""
-            guard !title.isEmpty else { continue }
             var origin = CGPoint.zero
             var size = CGSize.zero
             if CFGetTypeID(list[3]) == AXValueGetTypeID() { AXValueGetValue(list[3] as! AXValue, .cgPoint, &origin) }
             if CFGetTypeID(list[4]) == AXValueGetTypeID() { AXValueGetValue(list[4] as! AXValue, .cgSize, &size) }
-            found.append(Found(element: element, role: role, entry: Entry(title: title, frame: CGRect(origin: origin, size: size))))
+            let frame = CGRect(origin: origin, size: size)
+            if isRightOfSidebar(frame, limit: limit) { continue }
+            if let children = list[5] as? [AXUIElement] { queue.append(contentsOf: children) }
+            guard let role = list[0] as? String, ["AXButton", "AXLink", "AXHeading"].contains(role) else { continue }
+            let title = (list[1] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (list[2] as? String) ?? ""
+            guard !title.isEmpty else { continue }
+            found.append(Found(element: element, role: role, entry: Entry(title: title, frame: frame)))
         }
-        return found
+        return (found, index)
+    }
+
+    private static func frame(of element: AXUIElement) -> CGRect {
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        if let value = attribute(element, kAXPositionAttribute) { AXValueGetValue(value as! AXValue, .cgPoint, &origin) }
+        if let value = attribute(element, kAXSizeAttribute) { AXValueGetValue(value as! AXValue, .cgSize, &size) }
+        return CGRect(origin: origin, size: size)
     }
 
     private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
