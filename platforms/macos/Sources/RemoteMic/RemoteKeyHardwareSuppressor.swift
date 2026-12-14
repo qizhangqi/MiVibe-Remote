@@ -122,7 +122,8 @@ enum RemoteKeyHardwareSuppressionPolicy {
         case .volumeMute:
             usageValue = 0x7F
         case .disabled, .scrollUp, .scrollDown, .showDesktop, .appSwitcher, .playPause, .customShortcut, .cyclePreset,
-             .cycleAIApps, .openRemoteMic, .openCodex, .openWorkBuddy, .openClaude, .openCmux, .openWeChat, .openCursor,
+             .cycleAIApps, .previousTask, .nextTask, .openRemoteMic, .openCodex, .openWorkBuddy, .openClaude, .openCmux,
+             .openWeChat, .openCursor,
              .openXcode, .openSlack, .openWeCom, .openNeteaseMusic, .openChrome, .openChromeBeta, .openSafari,
              .openZed, .openDoubaoWork, .openGrokBot:
             return nil
