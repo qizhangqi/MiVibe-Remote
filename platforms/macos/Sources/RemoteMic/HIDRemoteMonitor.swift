@@ -83,6 +83,7 @@ final class HIDRemoteMonitor {
             updateStatus("按键由 macOS 原生处理")
             return
         }
+        DisplayPower.startTracking()
         let inputGranted = Self.isInputMonitoringGranted
         let accessibilityGranted = KeyboardInjector.isAccessibilityTrusted
         AppLogger.shared.write(

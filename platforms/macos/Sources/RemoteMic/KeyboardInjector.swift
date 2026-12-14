@@ -142,6 +142,10 @@ enum KeyboardInjector {
         )
     }
 
+    /// Claude's own link for "Sessions Waiting for You" (its Dock menu uses
+    /// it): opens a session that is waiting for the user, else a new one.
+    static let claudeWaitingSessionURL = URL(string: "claude://code/needs-input")!
+
     @discardableResult
     static func send(
         _ action: ButtonAction,
@@ -172,9 +176,30 @@ enum KeyboardInjector {
         },
         scrollPoster: ScrollPoster = {
             postScrollWheel(delta: $0)
-        }
+        },
+        screen: ScreenControl = .live,
+        urlOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     ) -> Bool {
         guard action != .disabled else { return true }
+        if action.isScreenKey {
+            if let step = ScreenKeyStep.next(
+                for: action,
+                screenUnavailable: screen.screenUnavailable(),
+                curtainShown: screen.curtainShown()
+            ) {
+                screen.perform(step)
+            }
+            return true
+        }
+        if screen.curtainShown() {
+            AppLogger.shared.write("SCREEN CURTAIN ignored action=\(action.rawValue)")
+            return true
+        }
+        if action == .openClaudeWaitingSession {
+            let opened = urlOpener(claudeWaitingSessionURL)
+            AppLogger.shared.write("APP ACTION url=\(claudeWaitingSessionURL.absoluteString) opened=\(opened)")
+            return true
+        }
         if action == .cycleAIApps {
             let frontmost = frontmostBundleIdentifier()
             guard let application = AIAppCycle.next(
@@ -261,7 +286,8 @@ enum KeyboardInjector {
             )
         case .cyclePreset, .cycleAIApps, .openRemoteMic, .openCodex, .openWorkBuddy, .openClaude, .openCmux, .openWeChat,
              .openCursor, .openXcode, .openSlack, .openWeCom, .openNeteaseMusic, .openChrome, .openChromeBeta, .openSafari,
-             .openZed, .openDoubaoWork, .openGrokBot:
+             .openZed, .openDoubaoWork, .openGrokBot, .toggleScreenCurtain, .toggleDisplaySleep,
+             .openClaudeWaitingSession:
             break
         }
         return true

@@ -310,6 +310,33 @@ enum AIAppCycle {
     }
 }
 
+/// Local addition: what a press of a screen key does. `screenUnavailable`
+/// means the displays are asleep, woke in the last moment (the press itself
+/// may have woken them), or sit behind the lock screen: then any screen key
+/// only wakes the displays, so a press meant to wake never blacks them out.
+enum ScreenKeyStep: Equatable {
+    case wakeDisplays
+    case showCurtain
+    case liftCurtain
+    case sleepDisplays
+
+    static func next(
+        for action: ButtonAction,
+        screenUnavailable: Bool,
+        curtainShown: Bool
+    ) -> ScreenKeyStep? {
+        switch action {
+        case .toggleScreenCurtain:
+            if screenUnavailable { return .wakeDisplays }
+            return curtainShown ? .liftCurtain : .showCurtain
+        case .toggleDisplaySleep:
+            return screenUnavailable ? .wakeDisplays : .sleepDisplays
+        default:
+            return nil
+        }
+    }
+}
+
 enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     case disabled
     case escape
@@ -350,6 +377,9 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     case openZed
     case openDoubaoWork
     case openGrokBot
+    case toggleScreenCurtain
+    case toggleDisplaySleep
+    case openClaudeWaitingSession
 
     var id: String { rawValue }
 
@@ -394,6 +424,9 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
         case .openZed: return "打开 Zed"
         case .openDoubaoWork: return "打开豆包工作"
         case .openGrokBot: return "打开 Grok Bot"
+        case .toggleScreenCurtain: return "黑幕（再按撤掉）"
+        case .toggleDisplaySleep: return "关屏幕（再按唤醒）"
+        case .openClaudeWaitingSession: return "打开等我回复的 Claude 会话"
         }
     }
 
@@ -421,7 +454,18 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     }
 
     var allowsRepeat: Bool {
-        presetApplication == nil && self != .cyclePreset && self != .cycleAIApps
+        presetApplication == nil && !Self.singleShotActions.contains(self)
+    }
+
+    private static let singleShotActions: Set<ButtonAction> = [
+        .cyclePreset, .cycleAIApps, .toggleScreenCurtain, .toggleDisplaySleep, .openClaudeWaitingSession,
+    ]
+
+    /// The screen keys are the only actions that work while the curtain is
+    /// up; every other remote action is dropped so nothing reaches an app
+    /// hidden behind the black.
+    var isScreenKey: Bool {
+        self == .toggleScreenCurtain || self == .toggleDisplaySleep
     }
 
     static func pickerActions(

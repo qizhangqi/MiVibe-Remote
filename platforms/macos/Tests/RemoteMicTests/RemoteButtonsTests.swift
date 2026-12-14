@@ -165,6 +165,88 @@ struct RemoteButtonsTests {
         #expect(opened == [.doubaoWork])
     }
 
+    @Test func screenKeysWakeFirstThenToggle() {
+        let next = { (action: ButtonAction, unavailable: Bool, curtain: Bool) in
+            ScreenKeyStep.next(for: action, screenUnavailable: unavailable, curtainShown: curtain)
+        }
+        #expect(next(.toggleScreenCurtain, false, false) == .showCurtain)
+        #expect(next(.toggleScreenCurtain, false, true) == .liftCurtain)
+        #expect(next(.toggleDisplaySleep, false, false) == .sleepDisplays)
+        #expect(next(.toggleDisplaySleep, false, true) == .sleepDisplays)
+        // Asleep, just woken or locked: either key only wakes the displays.
+        #expect(next(.toggleScreenCurtain, true, false) == .wakeDisplays)
+        #expect(next(.toggleDisplaySleep, true, false) == .wakeDisplays)
+        #expect(next(.openClaude, false, false) == nil)
+    }
+
+    @Test func screenActionsAreSingleShotAndNamed() {
+        #expect(ButtonAction.allCases.filter(\.isScreenKey) == [.toggleScreenCurtain, .toggleDisplaySleep])
+        #expect(!ButtonAction.toggleScreenCurtain.allowsRepeat)
+        #expect(!ButtonAction.toggleDisplaySleep.allowsRepeat)
+        #expect(!ButtonAction.openClaudeWaitingSession.allowsRepeat)
+        #expect(ButtonAction.toggleScreenCurtain.displayName == "黑幕（再按撤掉）")
+        #expect(ButtonAction.toggleDisplaySleep.displayName == "关屏幕（再按唤醒）")
+        #expect(ButtonAction.openClaudeWaitingSession.displayName == "打开等我回复的 Claude 会话")
+    }
+
+    @Test func screenKeysPerformTheirStepWithoutAccessibility() {
+        var steps: [ScreenKeyStep] = []
+        var curtain = false
+        let screen = ScreenControl(
+            screenUnavailable: { false },
+            curtainShown: { curtain },
+            perform: { steps.append($0) }
+        )
+
+        #expect(KeyboardInjector.send(.toggleScreenCurtain, accessibilityTrusted: { false }, screen: screen))
+        curtain = true
+        #expect(KeyboardInjector.send(.toggleScreenCurtain, accessibilityTrusted: { false }, screen: screen))
+        #expect(KeyboardInjector.send(.toggleDisplaySleep, accessibilityTrusted: { false }, screen: screen))
+        #expect(steps == [.showCurtain, .liftCurtain, .sleepDisplays])
+    }
+
+    @Test func curtainDropsEveryOtherRemoteAction() {
+        var scrolls: [Int32] = []
+        var urls: [URL] = []
+        var opened: [PresetApplication] = []
+        let curtain = ScreenControl(screenUnavailable: { false }, curtainShown: { true }, perform: { _ in })
+
+        #expect(KeyboardInjector.send(
+            .scrollUp,
+            accessibilityTrusted: { true },
+            scrollPoster: { scrolls.append($0) },
+            screen: curtain
+        ))
+        #expect(KeyboardInjector.send(
+            .openClaudeWaitingSession,
+            screen: curtain,
+            urlOpener: { urls.append($0); return true }
+        ))
+        #expect(KeyboardInjector.send(
+            .cycleAIApps,
+            applicationURL: { _ in URL(fileURLWithPath: "/Applications/Any.app") },
+            applicationOpener: { _, application, completion in opened.append(application); completion(nil) },
+            runningBundleIdentifiers: { Set(AIAppCycle.order.map(\.bundleIdentifier)) },
+            screen: curtain
+        ))
+        #expect(scrolls.isEmpty)
+        #expect(urls.isEmpty)
+        #expect(opened.isEmpty)
+    }
+
+    @Test func waitingSessionActionOpensClaudesLink() {
+        var urls: [URL] = []
+        let noCurtain = ScreenControl(screenUnavailable: { false }, curtainShown: { false }, perform: { _ in })
+
+        #expect(KeyboardInjector.send(
+            .openClaudeWaitingSession,
+            accessibilityTrusted: { false },
+            screen: noCurtain,
+            urlOpener: { urls.append($0); return true }
+        ))
+        #expect(urls.map(\.absoluteString) == ["claude://code/needs-input"])
+    }
+
     @Test func scrollActionsPostNativeWheelDeltas() {
         var deltas: [Int32] = []
 
