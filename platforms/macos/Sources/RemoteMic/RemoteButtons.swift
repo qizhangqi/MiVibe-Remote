@@ -331,6 +331,8 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     case customShortcut
     case cyclePreset
     case cycleAIApps
+    case previousTask
+    case nextTask
     case openRemoteMic
     case openCodex
     case openWorkBuddy
@@ -373,6 +375,8 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
         case .customShortcut: return "自定义快捷键"
         case .cyclePreset: return "循环切换预设"
         case .cycleAIApps: return "轮换打开 AI App"
+        case .previousTask: return "上一个任务"
+        case .nextTask: return "下一个任务"
         case .openRemoteMic: return "打开 MiVibe Remote"
         case .openCodex: return "打开 Codex"
         case .openWorkBuddy: return "打开 WorkBuddy"

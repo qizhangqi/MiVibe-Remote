@@ -21,10 +21,21 @@ enum KeyboardInjector {
     static let workBuddyVoiceKeyCode: CGKeyCode = 2
     static let workBuddyVoiceFlags: CGEventFlags = [.maskCommand]
     static let scrollWheelStep: Int32 = 3
+    static let previousTaskKeyCode: CGKeyCode = 33  // [
+    static let nextTaskKeyCode: CGKeyCode = 30  // ]
     /// WeChat 4.x exposes “语音输入文字（按住 Fn）”. Fn is a modifier and must
     /// be posted as flags-changed state, not as a normal microphone-key tap.
     static let weChatFunctionKeyCode: CGKeyCode = 63
     private static let eventSource = CGEventSource(stateID: .hidSystemState)
+
+    /// 上一个 / 下一个任务: Claude and browsers switch chats or tabs with
+    /// ⌘⇧[ / ⌘⇧]. ChatGPT (Codex) uses that pair for its tabs and moves through
+    /// the sidebar's tasks with ⌘⌥[ / ⌘⌥] ("Previous / Next Sidebar Item").
+    static func taskNavigationFlags(frontmost: String?) -> CGEventFlags {
+        frontmost == PresetApplication.codex.bundleIdentifier
+            ? [.maskCommand, .maskAlternate]
+            : [.maskCommand, .maskShift]
+    }
 
     static var isAccessibilityTrusted: Bool {
         AXIsProcessTrusted()
@@ -148,6 +159,9 @@ enum KeyboardInjector {
         runningBundleIdentifiers: () -> Set<String> = {
             Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
         },
+        sidebarNavigator: (String, Bool) -> Bool = {
+            SidebarNavigator.navigate(bundleIdentifier: $0, forward: $1)
+        },
         accessibilityTrusted: () -> Bool = { isAccessibilityTrusted },
         keyPoster: KeyPoster = { postKey(code: $0, flags: $1) },
         frontmostKeyPoster: KeyPoster = {
@@ -236,6 +250,15 @@ enum KeyboardInjector {
                     keyPoster(CGKeyCode(shortcut.keyCode), shortcut.cgEventFlags)
                 }
             }
+        case .previousTask, .nextTask:
+            let frontmost = frontmostBundleIdentifier()
+            // Grok Bot and Doubao Work have no shortcut for it: step through their sidebar.
+            if let frontmost, sidebarNavigator(frontmost, action == .nextTask) { break }
+            let flags = taskNavigationFlags(frontmost: frontmost)
+            keyPoster(action == .nextTask ? nextTaskKeyCode : previousTaskKeyCode, flags)
+            AppLogger.shared.write(
+                "TASK NAV action=\(action.rawValue) app=\(frontmost ?? "none") chord=\(flags.contains(.maskAlternate) ? "cmd+alt" : "cmd+shift")"
+            )
         case .cyclePreset, .cycleAIApps, .openRemoteMic, .openCodex, .openWorkBuddy, .openClaude, .openCmux, .openWeChat,
              .openCursor, .openXcode, .openSlack, .openWeCom, .openNeteaseMusic, .openChrome, .openChromeBeta, .openSafari,
              .openZed, .openDoubaoWork, .openGrokBot:

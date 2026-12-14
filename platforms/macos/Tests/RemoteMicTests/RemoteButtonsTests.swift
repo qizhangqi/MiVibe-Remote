@@ -67,6 +67,45 @@ struct RemoteButtonsTests {
         #expect(!ButtonAction.cycleAIApps.allowsRepeat)
         #expect(ButtonAction.scrollUp.allowsRepeat)
         #expect(ButtonAction.scrollDown.allowsRepeat)
+        #expect(ButtonAction.previousTask.allowsRepeat)
+        #expect(ButtonAction.nextTask.allowsRepeat)
+    }
+
+    @Test func taskNavigationUsesTheSidebarChordOnlyInChatGPT() {
+        let commandOption: CGEventFlags = [.maskCommand, .maskAlternate]
+        let commandShift: CGEventFlags = [.maskCommand, .maskShift]
+        #expect(KeyboardInjector.taskNavigationFlags(frontmost: PresetApplication.codex.bundleIdentifier) == commandOption)
+        #expect(KeyboardInjector.taskNavigationFlags(frontmost: PresetApplication.claude.bundleIdentifier) == commandShift)
+        #expect(KeyboardInjector.taskNavigationFlags(frontmost: PresetApplication.chromeBeta.bundleIdentifier) == commandShift)
+        #expect(KeyboardInjector.taskNavigationFlags(frontmost: nil) == commandShift)
+        #expect(ButtonAction.previousTask.displayName == "上一个任务")
+        #expect(ButtonAction.nextTask.displayName == "下一个任务")
+    }
+
+    @Test func taskNavigationPostsBracketKeysForTheFrontmostApp() {
+        var posted: [(CGKeyCode, CGEventFlags)] = []
+        let poster: KeyboardInjector.KeyPoster = { posted.append(($0, $1)) }
+
+        #expect(KeyboardInjector.send(
+            .nextTask,
+            frontmostBundleIdentifier: { PresetApplication.codex.bundleIdentifier },
+            accessibilityTrusted: { true },
+            keyPoster: poster
+        ))
+        #expect(KeyboardInjector.send(
+            .previousTask,
+            frontmostBundleIdentifier: { PresetApplication.chromeBeta.bundleIdentifier },
+            accessibilityTrusted: { true },
+            keyPoster: poster
+        ))
+        #expect(posted.count == 2)
+        #expect(posted.first?.0 == 30)
+        #expect(posted.first?.1 == [.maskCommand, .maskAlternate])
+        #expect(posted.last?.0 == 33)
+        #expect(posted.last?.1 == [.maskCommand, .maskShift])
+        // Like every key action, it needs Accessibility to post anything.
+        #expect(!KeyboardInjector.send(.nextTask, accessibilityTrusted: { false }, keyPoster: poster))
+        #expect(posted.count == 2)
     }
 
     @Test func aiAppCycleFollowsTheChosenOrder() {
