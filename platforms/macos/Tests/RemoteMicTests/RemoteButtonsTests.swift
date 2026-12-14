@@ -183,10 +183,12 @@ struct RemoteButtonsTests {
         #expect(ButtonAction.allCases.filter(\.isScreenKey) == [.toggleScreenCurtain, .toggleDisplaySleep])
         #expect(!ButtonAction.toggleScreenCurtain.allowsRepeat)
         #expect(!ButtonAction.toggleDisplaySleep.allowsRepeat)
-        #expect(!ButtonAction.openClaudeWaitingSession.allowsRepeat)
+        #expect(!ButtonAction.openClaudeLastSession.allowsRepeat)
+        #expect(!ButtonAction.nextAttentionTask.allowsRepeat)
         #expect(ButtonAction.toggleScreenCurtain.displayName == "黑幕（再按撤掉）")
         #expect(ButtonAction.toggleDisplaySleep.displayName == "关屏幕（再按唤醒）")
-        #expect(ButtonAction.openClaudeWaitingSession.displayName == "打开等我回复的 Claude 会话")
+        #expect(ButtonAction.openClaudeLastSession.displayName == "回到 Claude 最后用的会话")
+        #expect(ButtonAction.nextAttentionTask.displayName == "下一个要我关注的任务")
     }
 
     @Test func screenKeysPerformTheirStepWithoutAccessibility() {
@@ -218,8 +220,9 @@ struct RemoteButtonsTests {
             screen: curtain
         ))
         #expect(KeyboardInjector.send(
-            .openClaudeWaitingSession,
+            .nextAttentionTask,
             screen: curtain,
+            attention: AttentionControl(claudeTasks: { [] }, claudeShowing: { nil }),
             urlOpener: { urls.append($0); return true }
         ))
         #expect(KeyboardInjector.send(
@@ -234,17 +237,120 @@ struct RemoteButtonsTests {
         #expect(opened.isEmpty)
     }
 
-    @Test func waitingSessionActionOpensClaudesLink() {
-        var urls: [URL] = []
-        let noCurtain = ScreenControl(screenUnavailable: { false }, curtainShown: { false }, perform: { _ in })
+    @Test func attentionQueueWalksMostUrgentAndOldestFirst() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        let task = { (id: String, level: AttentionLevel, minutes: Double) in
+            AttentionTask(id: id, level: level, since: t0.addingTimeInterval(minutes * 60))
+        }
+        let tasks = [
+            task("running", .working, 0),
+            task("idle", .background, 0),
+            task("unreadOld", .unread, 1),
+            task("decideNew", .needsDecision, 9),
+            task("unreadNew", .unread, 5),
+            task("decideOld", .needsDecision, 2),
+        ]
+        #expect(AttentionQueue.ordered(tasks).map(\.id)
+            == ["decideOld", "decideNew", "unreadOld", "unreadNew", "running", "idle"])
 
-        #expect(KeyboardInjector.send(
-            .openClaudeWaitingSession,
-            accessibilityTrusted: { false },
-            screen: noCurtain,
-            urlOpener: { urls.append($0); return true }
-        ))
-        #expect(urls.map(\.absoluteString) == ["claude://code/needs-input"])
+        // Presses in a row walk the queue and wrap, skipping the session on screen.
+        var last: AttentionTask?
+        var showing: String? = "elsewhere"
+        var visited: [String] = []
+        for _ in 0..<7 {
+            let next = AttentionQueue.next(after: last, showing: showing, in: tasks)!
+            visited.append(next.id)
+            last = next
+            showing = next.id
+        }
+        #expect(visited == ["decideOld", "decideNew", "unreadOld", "unreadNew", "running", "idle", "decideOld"])
+
+        // An unread task you open turns read and leaves the queue: the walk goes
+        // on to the next unread one, not back to the 🔴 one at the top.
+        var queue = tasks
+        last = nil
+        showing = "decideOld"
+        visited = []
+        for _ in 0..<4 {
+            let next = AttentionQueue.next(after: last, showing: showing, in: queue)!
+            visited.append(next.id)
+            last = next
+            showing = next.id
+            if next.level == .unread { queue.removeAll { $0.id == next.id } }
+        }
+        #expect(visited == ["decideNew", "unreadOld", "unreadNew", "running"])
+
+        let gone = task("gone", .unread, 3)
+        #expect(AttentionQueue.next(after: gone, showing: nil, in: tasks)?.id == "unreadNew")
+        #expect(AttentionQueue.next(after: task("last", .background, 9), showing: nil, in: tasks)?.id == "decideOld")
+        #expect(AttentionQueue.next(after: nil, showing: "only", in: [task("only", .unread, 0)]) == nil)
+        #expect(AttentionQueue.next(after: nil, showing: nil, in: []) == nil)
+    }
+
+    @Test func statusLightKeepsRecentSessionsThatWantYou() {
+        let now = Date(timeIntervalSince1970: 100_000)
+        let files: [(name: String, firstLine: String, modified: Date)] = [
+            ("a", "needs", now.addingTimeInterval(-60)),
+            ("b", "done", now.addingTimeInterval(-11 * 3600)),
+            ("c", "working", now.addingTimeInterval(-13 * 3600)),  // stopped long ago without saying so
+            ("d", "waiting", now),
+            ("e", "read", now),
+            ("f", "ended", now),
+            ("g.81965", "needs", now),  // a write the hook never moved into place
+        ]
+        let tasks = StatusLight.tasks(files: files, now: now)
+        #expect(tasks.map(\.id) == ["a", "b", "d"])
+        #expect(tasks.map(\.level) == [.needsDecision, .unread, .background])
+        #expect(tasks.first?.since == now.addingTimeInterval(-60))
+    }
+
+    @Test func claudeLogAndLinkNameTheSession() {
+        let log = """
+        2026-12-14 11:28:18 [info] [CCD] LocalSessions.setFocusedSession: sessionId=local_aaa-1
+        2026-12-14 11:28:44 [info] [CCD] LocalSessions.setFocusedSession: sessionId=local_bbb-2
+        2026-12-14 11:28:45 [info] something else
+        """
+        #expect(ClaudeLink.lastFocusedSession(inLog: log) == "local_bbb-2")
+        #expect(ClaudeLink.lastFocusedSession(inLog: "nothing here") == nil)
+        #expect(ClaudeLink.continueURL(session: "local_bbb-2").absoluteString
+            == "claude://code/continue?session=local_bbb-2")
+        #expect(ClaudeLink.continueURL(session: nil).absoluteString == "claude://code/continue?session=last")
+    }
+
+    @Test func homeAndMenuKeysOpenClaudeSessions() {
+        KeyboardInjector.lastAttentionJump = nil
+        var urls: [String] = []
+        var showing: String? = "local_last"
+        var tasks = [
+            AttentionTask(id: "local_unread", level: .unread, since: Date(timeIntervalSince1970: 1)),
+            AttentionTask(id: "local_decide", level: .needsDecision, since: Date(timeIntervalSince1970: 2)),
+        ]
+        let press = { (action: ButtonAction) in
+            _ = KeyboardInjector.send(
+                action,
+                accessibilityTrusted: { false },
+                screen: ScreenControl(screenUnavailable: { false }, curtainShown: { false }, perform: { _ in }),
+                attention: AttentionControl(claudeTasks: { tasks }, claudeShowing: { showing }),
+                urlOpener: { urls.append($0.absoluteString); showing = $0.query?.components(separatedBy: "=").last; return true }
+            )
+        }
+        let link = { (session: String) in "claude://code/continue?session=\(session)" }
+
+        press(.openClaudeLastSession)
+        press(.nextAttentionTask)
+        press(.nextAttentionTask)
+        press(.nextAttentionTask)
+        tasks = []
+        press(.nextAttentionTask)
+        showing = nil
+        press(.openClaudeLastSession)
+        #expect(urls == [
+            link("local_last"),
+            link("local_decide"), link("local_unread"), link("local_decide"),
+            link("local_decide"),  // nothing wants you: same as 主页
+            link("last"),
+        ])
+        KeyboardInjector.lastAttentionJump = nil
     }
 
     @Test func scrollActionsPostNativeWheelDeltas() {

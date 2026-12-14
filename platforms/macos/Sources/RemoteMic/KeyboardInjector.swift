@@ -144,7 +144,8 @@ enum KeyboardInjector {
 
     /// Claude's own link for "Sessions Waiting for You" (its Dock menu uses
     /// it): opens a session that is waiting for the user, else a new one.
-    static let claudeWaitingSessionURL = URL(string: "claude://code/needs-input")!
+    /// The task the 菜单 key jumped to last, so the next press moves past it.
+    static var lastAttentionJump: AttentionTask?
 
     @discardableResult
     static func send(
@@ -178,6 +179,7 @@ enum KeyboardInjector {
             postScrollWheel(delta: $0)
         },
         screen: ScreenControl = .live,
+        attention: AttentionControl = .live,
         urlOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     ) -> Bool {
         guard action != .disabled else { return true }
@@ -195,9 +197,8 @@ enum KeyboardInjector {
             AppLogger.shared.write("SCREEN CURTAIN ignored action=\(action.rawValue)")
             return true
         }
-        if action == .openClaudeWaitingSession {
-            let opened = urlOpener(claudeWaitingSessionURL)
-            AppLogger.shared.write("APP ACTION url=\(claudeWaitingSessionURL.absoluteString) opened=\(opened)")
+        if action == .openClaudeLastSession || action == .nextAttentionTask {
+            openClaudeSession(for: action, attention: attention, urlOpener: urlOpener)
             return true
         }
         if action == .cycleAIApps {
@@ -287,10 +288,37 @@ enum KeyboardInjector {
         case .cyclePreset, .cycleAIApps, .openRemoteMic, .openCodex, .openWorkBuddy, .openClaude, .openCmux, .openWeChat,
              .openCursor, .openXcode, .openSlack, .openWeCom, .openNeteaseMusic, .openChrome, .openChromeBeta, .openSafari,
              .openZed, .openDoubaoWork, .openGrokBot, .toggleScreenCurtain, .toggleDisplaySleep,
-             .openClaudeWaitingSession:
+             .openClaudeLastSession, .nextAttentionTask:
             break
         }
         return true
+    }
+
+    /// 主页 brings Claude up on the session you last opened; 菜单 jumps to the
+    /// next Claude session that wants you, or does what 主页 does when none does.
+    private static func openClaudeSession(
+        for action: ButtonAction,
+        attention: AttentionControl,
+        urlOpener: (URL) -> Bool
+    ) {
+        let showing = attention.claudeShowing()
+        var target = showing
+        var note = ""
+        if action == .nextAttentionTask {
+            let tasks = attention.claudeTasks()
+            if let task = AttentionQueue.next(after: lastAttentionJump, showing: showing, in: tasks) {
+                lastAttentionJump = task
+                target = task.id
+                note = " level=\(task.level) waiting=\(tasks.count)"
+            } else {
+                note = " none_waiting waiting=\(tasks.count)"
+            }
+        }
+        let url = ClaudeLink.continueURL(session: target)
+        let opened = urlOpener(url)
+        AppLogger.shared.write(
+            "CLAUDE SESSION action=\(action.rawValue) showing=\(showing ?? "none") open=\(target ?? "last")\(note) opened=\(opened)"
+        )
     }
 
     private static func open(

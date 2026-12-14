@@ -337,6 +337,101 @@ enum ScreenKeyStep: Equatable {
     }
 }
 
+/// Local addition: how much a task wants you, most urgent first: 🔴 waiting
+/// for your decision, ℹ️ finished but unread, 🟡 running, 🔵 turn over with
+/// background work still running.
+enum AttentionLevel: Int, Comparable {
+    case needsDecision
+    case unread
+    case working
+    case background
+
+    static func < (lhs: AttentionLevel, rhs: AttentionLevel) -> Bool { lhs.rawValue < rhs.rawValue }
+
+    /// The state names on the first line of a status-light file
+    /// (~/.claude/status-light/hook.sh). read, stopped and ended want nothing.
+    init?(statusLight state: String) {
+        switch state {
+        case "needs": self = .needsDecision
+        case "done": self = .unread
+        case "working": self = .working
+        case "waiting": self = .background
+        default: return nil
+        }
+    }
+}
+
+struct AttentionTask: Equatable {
+    let id: String
+    let level: AttentionLevel
+    /// When the task entered its level.
+    let since: Date
+}
+
+enum AttentionQueue {
+    /// Most urgent level first; within a level, the one waiting longest first.
+    static func ordered(_ tasks: [AttentionTask]) -> [AttentionTask] {
+        tasks.sorted(by: precedes)
+    }
+
+    private static func precedes(_ a: AttentionTask, _ b: AttentionTask) -> Bool {
+        (a.level, a.since, a.id) < (b.level, b.since, b.id)
+    }
+
+    /// The task queued after the one jumped to last, wrapping around, so presses
+    /// in a row walk the whole queue. It goes by where that task stood rather
+    /// than by finding it again: an unread task you open turns read and leaves
+    /// the queue, and an opened 🔴 task stays first until you answer, so
+    /// restarting from the top would bounce back to it. The task on screen is skipped.
+    static func next(after last: AttentionTask?, showing: String?, in tasks: [AttentionTask]) -> AttentionTask? {
+        let queue = ordered(tasks)
+        let start = last.map { last in queue.firstIndex { precedes(last, $0) } ?? queue.count } ?? 0
+        return (0..<queue.count).map { queue[(start + $0) % queue.count] }.first { $0.id != showing }
+    }
+}
+
+/// Claude Code sessions as the status light records them: one file per
+/// session, named by its Claude Code session id, state on the first line,
+/// modified when the state last changed.
+enum StatusLight {
+    /// Older files are sessions that stopped without saying so (the status
+    /// dots on titles use the same window).
+    static let window: TimeInterval = 12 * 3600
+
+    static func tasks(
+        files: [(name: String, firstLine: String, modified: Date)],
+        now: Date
+    ) -> [AttentionTask] {
+        files.compactMap { file in
+            // name.<pid> is a write the hook never finished moving into place.
+            guard !file.name.contains("."),
+                  now.timeIntervalSince(file.modified) <= window,
+                  let level = AttentionLevel(statusLight: file.firstLine)
+            else { return nil }
+            return AttentionTask(id: file.name, level: level, since: file.modified)
+        }
+    }
+}
+
+enum ClaudeLink {
+    static let focusMarker = "setFocusedSession: sessionId="
+
+    /// The session you last opened in Claude, from its main.log.
+    static func lastFocusedSession(inLog text: String) -> String? {
+        guard let marker = text.range(of: focusMarker, options: .backwards) else { return nil }
+        let id = text[marker.upperBound...].prefix { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+        return id.isEmpty ? nil : String(id)
+    }
+
+    /// Claude opens a desktop session (local_…) given here, or with "last"
+    /// the one with the latest activity.
+    static func continueURL(session: String?) -> URL {
+        var components = URLComponents(string: "claude://code/continue")!
+        components.queryItems = [URLQueryItem(name: "session", value: session ?? "last")]
+        return components.url!
+    }
+}
+
 enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     case disabled
     case escape
@@ -379,7 +474,8 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     case openGrokBot
     case toggleScreenCurtain
     case toggleDisplaySleep
-    case openClaudeWaitingSession
+    case openClaudeLastSession
+    case nextAttentionTask
 
     var id: String { rawValue }
 
@@ -426,7 +522,8 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
         case .openGrokBot: return "打开 Grok Bot"
         case .toggleScreenCurtain: return "黑幕（再按撤掉）"
         case .toggleDisplaySleep: return "关屏幕（再按唤醒）"
-        case .openClaudeWaitingSession: return "打开等我回复的 Claude 会话"
+        case .openClaudeLastSession: return "回到 Claude 最后用的会话"
+        case .nextAttentionTask: return "下一个要我关注的任务"
         }
     }
 
@@ -458,7 +555,8 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     }
 
     private static let singleShotActions: Set<ButtonAction> = [
-        .cyclePreset, .cycleAIApps, .toggleScreenCurtain, .toggleDisplaySleep, .openClaudeWaitingSession,
+        .cyclePreset, .cycleAIApps, .toggleScreenCurtain, .toggleDisplaySleep, .openClaudeLastSession,
+        .nextAttentionTask,
     ]
 
     /// The screen keys are the only actions that work while the curtain is

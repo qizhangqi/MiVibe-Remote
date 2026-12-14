@@ -126,7 +126,7 @@ enum RemoteKeyHardwareSuppressionPolicy {
              .openWeChat, .openCursor,
              .openXcode, .openSlack, .openWeCom, .openNeteaseMusic, .openChrome, .openChromeBeta, .openSafari,
              .openZed, .openDoubaoWork, .openGrokBot, .toggleScreenCurtain, .toggleDisplaySleep,
-             .openClaudeWaitingSession:
+             .openClaudeLastSession, .nextAttentionTask:
             return nil
         }
         return usage(usageValue)
