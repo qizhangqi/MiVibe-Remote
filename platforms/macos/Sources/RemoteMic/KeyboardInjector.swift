@@ -142,6 +142,12 @@ enum KeyboardInjector {
             return NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)
         },
         applicationOpener: ApplicationOpener = openApplication,
+        frontmostBundleIdentifier: () -> String? = {
+            NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        },
+        runningBundleIdentifiers: () -> Set<String> = {
+            Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        },
         accessibilityTrusted: () -> Bool = { isAccessibilityTrusted },
         keyPoster: KeyPoster = { postKey(code: $0, flags: $1) },
         frontmostKeyPoster: KeyPoster = {
@@ -155,6 +161,21 @@ enum KeyboardInjector {
         }
     ) -> Bool {
         guard action != .disabled else { return true }
+        if action == .cycleAIApps {
+            let frontmost = frontmostBundleIdentifier()
+            guard let application = AIAppCycle.next(
+                frontmost: frontmost,
+                running: runningBundleIdentifiers()
+            ) else {
+                AppLogger.shared.write("APP ACTION cycle skipped reason=none_running")
+                return true
+            }
+            AppLogger.shared.write(
+                "APP ACTION cycle from=\(frontmost ?? "none") to=\(application.bundleIdentifier)"
+            )
+            open(application, applicationURL: applicationURL, applicationOpener: applicationOpener)
+            return true
+        }
         if let application = action.presetApplication {
             open(
                 application,
@@ -215,8 +236,9 @@ enum KeyboardInjector {
                     keyPoster(CGKeyCode(shortcut.keyCode), shortcut.cgEventFlags)
                 }
             }
-        case .cyclePreset, .openRemoteMic, .openCodex, .openWorkBuddy, .openClaude, .openCmux, .openWeChat, .openCursor, .openXcode,
-             .openSlack, .openWeCom, .openNeteaseMusic, .openChrome, .openChromeBeta, .openSafari, .openZed, .openDoubaoWork:
+        case .cyclePreset, .cycleAIApps, .openRemoteMic, .openCodex, .openWorkBuddy, .openClaude, .openCmux, .openWeChat,
+             .openCursor, .openXcode, .openSlack, .openWeCom, .openNeteaseMusic, .openChrome, .openChromeBeta, .openSafari,
+             .openZed, .openDoubaoWork, .openGrokBot:
             break
         }
         return true
