@@ -159,6 +159,9 @@ enum KeyboardInjector {
         runningBundleIdentifiers: () -> Set<String> = {
             Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
         },
+        sidebarNavigator: (String, Bool) -> Bool = {
+            SidebarNavigator.navigate(bundleIdentifier: $0, forward: $1)
+        },
         accessibilityTrusted: () -> Bool = { isAccessibilityTrusted },
         keyPoster: KeyPoster = { postKey(code: $0, flags: $1) },
         frontmostKeyPoster: KeyPoster = {
@@ -249,6 +252,8 @@ enum KeyboardInjector {
             }
         case .previousTask, .nextTask:
             let frontmost = frontmostBundleIdentifier()
+            // Grok Bot and Doubao Work have no shortcut for it: step through their sidebar.
+            if let frontmost, sidebarNavigator(frontmost, action == .nextTask) { break }
             let flags = taskNavigationFlags(frontmost: frontmost)
             keyPoster(action == .nextTask ? nextTaskKeyCode : previousTaskKeyCode, flags)
             AppLogger.shared.write(
