@@ -78,6 +78,115 @@ enum SidebarNavigator {
     private static let queue = DispatchQueue(label: "SidebarNavigator", qos: .userInitiated)
     private static var lastPressed: Pressed?
 
+    /// Debug aid, on while `defaults write com.mivibe.remote debugSidebarDump -bool true`:
+    /// the 菜单 key writes the left part of the app's window (its sidebar) as a
+    /// tree to ~/Library/Logs/RemoteMic/sidebar-<app>.txt, with every attribute
+    /// that could mark a task unread or running.
+    static let dumpSetting = "debugSidebarDump"
+
+    static func dumpSidebar(bundleIdentifier: String) -> Bool {
+        guard UserDefaults.standard.bool(forKey: dumpSetting), handles(bundleIdentifier),
+              let pid = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+                  .first?.processIdentifier
+        else { return false }
+        queue.async {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            guard let window = attribute(app, kAXFocusedWindowAttribute) else {
+                AppLogger.shared.write("SIDEBAR DUMP app=\(bundleIdentifier) result=no_window")
+                return
+            }
+            let windowFrame = frame(of: window as! AXUIElement)
+            var lines = ["window \(attribute(window as! AXUIElement, kAXTitleAttribute) as? String ?? "") \(windowFrame)"]
+            var visited = 0
+            func text(_ element: AXUIElement, _ name: String) -> String {
+                guard let value = attribute(element, name) else { return "" }
+                if let string = value as? String { return string }
+                if let strings = value as? [String] { return strings.joined(separator: ".") }
+                if let number = value as? NSNumber { return number.stringValue }
+                return ""
+            }
+            func walk(_ element: AXUIElement, depth: Int) {
+                visited += 1
+                guard visited <= 6000, depth <= 40 else { return }
+                let box = frame(of: element)
+                if box.width > 0, box.minX >= windowFrame.minX + 420 { return }
+                let fields = [
+                    ("sub", text(element, kAXSubroleAttribute)), ("t", text(element, kAXTitleAttribute)),
+                    ("d", text(element, kAXDescriptionAttribute)), ("v", String(text(element, kAXValueAttribute).prefix(80))),
+                    ("help", text(element, kAXHelpAttribute)), ("id", text(element, "AXIdentifier")),
+                    ("cls", text(element, "AXDOMClassList")), ("sel", text(element, kAXSelectedAttribute)),
+                ].filter { !$0.1.isEmpty }.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+                let origin = "\(Int(box.minX - windowFrame.minX)),\(Int(box.minY - windowFrame.minY))"
+                lines.append(String(repeating: " ", count: depth)
+                    + "\(text(element, kAXRoleAttribute)) [\(origin) \(Int(box.width))x\(Int(box.height))] \(fields)")
+                for child in (attribute(element, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
+                    walk(child, depth: depth + 1)
+                }
+            }
+            walk(window as! AXUIElement, depth: 0)
+            let file = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Logs/RemoteMic/sidebar-\(bundleIdentifier).txt")
+            let written = (try? lines.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)) != nil
+            AppLogger.shared.write("SIDEBAR DUMP app=\(bundleIdentifier) elements=\(visited) written=\(written)")
+        }
+        return true
+    }
+
+    /// 菜单 in Grok Bot: press the next bot that wants you, in the order the
+    /// other apps use (AttentionQueue). Only touched on `queue`.
+    private static var lastGrokJump: AttentionTask?
+
+    static func jumpToNextGrokTask() -> Bool {
+        let bundleIdentifier = PresetApplication.grokBot.bundleIdentifier
+        guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+            .first?.processIdentifier
+        else { return false }
+        queue.async {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let result = pressNextGrokTask(pid: pid)
+            let end = DispatchTime.now().uptimeNanoseconds
+            AppLogger.shared.write("GROK BOT \(result) ms=\((end - start) / 1_000_000)")
+        }
+        return true
+    }
+
+    private static func pressNextGrokTask(pid: pid_t) -> String {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        guard let window = attribute(app, kAXFocusedWindowAttribute) else { return "no_window" }
+        var rows: [(label: String, element: AXUIElement)] = []
+        var showing: String?
+        var queue = [window as! AXUIElement]
+        var index = 0
+        while index < queue.count, index < 3000 {
+            let element = queue[index]
+            index += 1
+            let role = attribute(element, kAXRoleAttribute) as? String
+            // The open bot's chat: note its name, skip its transcript.
+            if attribute(element, kAXSubroleAttribute) as? String == "AXLandmarkMain" {
+                showing = attribute(element, kAXTitleAttribute) as? String
+                continue
+            }
+            if role == kAXButtonRole,
+               let classes = attribute(element, "AXDOMClassList") as? [String], classes.contains("sand-agent-item"),
+               let label = attribute(element, kAXDescriptionAttribute) as? String, !label.isEmpty {
+                rows.append((label, element))
+                continue
+            }
+            queue.append(contentsOf: (attribute(element, kAXChildrenAttribute) as? [AXUIElement]) ?? [])
+        }
+        let tasks = GrokSidebar.tasks(labels: rows.map(\.label))
+        guard let task = AttentionQueue.next(after: lastGrokJump, showing: showing, in: tasks) else {
+            return "none_waiting rows=\(rows.count) showing=\(showing ?? "none")"
+        }
+        guard let row = rows.first(where: { GrokSidebar.name(label: $0.label) == task.id }) else { return "not_found" }
+        let pressed = AXUIElementPerformAction(row.element, kAXPressAction as CFString)
+        guard pressed == .success else { return "press_failed \(pressed.rawValue)" }
+        lastGrokJump = task
+        return "pressed level=\(task.level) waiting=\(tasks.count) rows=\(rows.count) visited=\(index)"
+    }
+
     /// Returns false when the app is not one this navigator handles.
     static func navigate(bundleIdentifier: String, forward: Bool) -> Bool {
         guard handles(bundleIdentifier),

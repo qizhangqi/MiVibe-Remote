@@ -125,7 +125,8 @@ enum RemoteKeyHardwareSuppressionPolicy {
              .cycleAIApps, .previousTask, .nextTask, .openRemoteMic, .openCodex, .openWorkBuddy, .openClaude, .openCmux,
              .openWeChat, .openCursor,
              .openXcode, .openSlack, .openWeCom, .openNeteaseMusic, .openChrome, .openChromeBeta, .openSafari,
-             .openZed, .openDoubaoWork, .openGrokBot:
+             .openZed, .openDoubaoWork, .openGrokBot, .toggleScreenCurtain, .toggleDisplaySleep,
+             .openClaudeLastSession, .nextAttentionTask:
             return nil
         }
         return usage(usageValue)

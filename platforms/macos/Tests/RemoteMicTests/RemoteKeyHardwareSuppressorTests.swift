@@ -92,6 +92,14 @@ struct RemoteKeyHardwareSuppressorTests {
             action: .openCodex,
             hasSecondaryActions: false
         ))
+        // The remote's power key must never reach macOS as a real power key.
+        for action in [ButtonAction.toggleScreenCurtain, .toggleDisplaySleep, .openClaudeLastSession, .nextAttentionTask] {
+            #expect(RemoteKeyHardwareSuppressionPolicy.requiresApplicationDelivery(
+                button: .power,
+                action: action,
+                hasSecondaryActions: false
+            ))
+        }
         #expect(RemoteKeyHardwareSuppressionPolicy.hardwareDestination(
             button: .left,
             for: .arrowRight,

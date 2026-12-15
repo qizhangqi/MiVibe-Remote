@@ -165,6 +165,286 @@ struct RemoteButtonsTests {
         #expect(opened == [.doubaoWork])
     }
 
+    @Test func screenKeysWakeFirstThenToggle() {
+        let next = { (action: ButtonAction, unavailable: Bool, curtain: Bool) in
+            ScreenKeyStep.next(for: action, screenUnavailable: unavailable, curtainShown: curtain)
+        }
+        #expect(next(.toggleScreenCurtain, false, false) == .showCurtain)
+        #expect(next(.toggleScreenCurtain, false, true) == .liftCurtain)
+        #expect(next(.toggleDisplaySleep, false, false) == .sleepDisplays)
+        #expect(next(.toggleDisplaySleep, false, true) == .sleepDisplays)
+        // Asleep, just woken or locked: either key only wakes the displays.
+        #expect(next(.toggleScreenCurtain, true, false) == .wakeDisplays)
+        #expect(next(.toggleDisplaySleep, true, false) == .wakeDisplays)
+        #expect(next(.openClaude, false, false) == nil)
+    }
+
+    @Test func screenActionsAreSingleShotAndNamed() {
+        #expect(ButtonAction.allCases.filter(\.isScreenKey) == [.toggleScreenCurtain, .toggleDisplaySleep])
+        #expect(!ButtonAction.toggleScreenCurtain.allowsRepeat)
+        #expect(!ButtonAction.toggleDisplaySleep.allowsRepeat)
+        #expect(!ButtonAction.openClaudeLastSession.allowsRepeat)
+        #expect(!ButtonAction.nextAttentionTask.allowsRepeat)
+        #expect(ButtonAction.toggleScreenCurtain.displayName == "黑幕（再按撤掉）")
+        #expect(ButtonAction.toggleDisplaySleep.displayName == "关屏幕（再按唤醒）")
+        #expect(ButtonAction.openClaudeLastSession.displayName == "回到 Claude 最后用的会话")
+        #expect(ButtonAction.nextAttentionTask.displayName == "下一个要我关注的任务")
+    }
+
+    @Test func screenKeysPerformTheirStepWithoutAccessibility() {
+        var steps: [ScreenKeyStep] = []
+        var curtain = false
+        let screen = ScreenControl(
+            screenUnavailable: { false },
+            curtainShown: { curtain },
+            perform: { steps.append($0) }
+        )
+
+        #expect(KeyboardInjector.send(.toggleScreenCurtain, accessibilityTrusted: { false }, screen: screen))
+        curtain = true
+        #expect(KeyboardInjector.send(.toggleScreenCurtain, accessibilityTrusted: { false }, screen: screen))
+        #expect(KeyboardInjector.send(.toggleDisplaySleep, accessibilityTrusted: { false }, screen: screen))
+        #expect(steps == [.showCurtain, .liftCurtain, .sleepDisplays])
+    }
+
+    @Test func curtainDropsEveryOtherRemoteAction() {
+        var scrolls: [Int32] = []
+        var urls: [URL] = []
+        var opened: [PresetApplication] = []
+        let curtain = ScreenControl(screenUnavailable: { false }, curtainShown: { true }, perform: { _ in })
+
+        #expect(KeyboardInjector.send(
+            .scrollUp,
+            accessibilityTrusted: { true },
+            scrollPoster: { scrolls.append($0) },
+            screen: curtain
+        ))
+        #expect(KeyboardInjector.send(
+            .nextAttentionTask,
+            screen: curtain,
+            attention: AttentionControl(claudeTasks: { [] }, claudeShowing: { nil }),
+            urlOpener: { urls.append($0); return true }
+        ))
+        #expect(KeyboardInjector.send(
+            .cycleAIApps,
+            applicationURL: { _ in URL(fileURLWithPath: "/Applications/Any.app") },
+            applicationOpener: { _, application, completion in opened.append(application); completion(nil) },
+            runningBundleIdentifiers: { Set(AIAppCycle.order.map(\.bundleIdentifier)) },
+            screen: curtain
+        ))
+        #expect(scrolls.isEmpty)
+        #expect(urls.isEmpty)
+        #expect(opened.isEmpty)
+    }
+
+    @Test func attentionQueueWalksMostUrgentAndOldestFirst() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        let task = { (id: String, level: AttentionLevel, minutes: Double) in
+            AttentionTask(id: id, level: level, since: t0.addingTimeInterval(minutes * 60))
+        }
+        let tasks = [
+            task("running", .working, 0),
+            task("idle", .background, 0),
+            task("unreadOld", .unread, 1),
+            task("decideNew", .needsDecision, 9),
+            task("unreadNew", .unread, 5),
+            task("decideOld", .needsDecision, 2),
+        ]
+        #expect(AttentionQueue.ordered(tasks).map(\.id)
+            == ["decideOld", "decideNew", "unreadOld", "unreadNew", "running", "idle"])
+
+        // Presses in a row walk the queue and wrap, skipping the session on screen.
+        var last: AttentionTask?
+        var showing: String? = "elsewhere"
+        var visited: [String] = []
+        for _ in 0..<7 {
+            let next = AttentionQueue.next(after: last, showing: showing, in: tasks)!
+            visited.append(next.id)
+            last = next
+            showing = next.id
+        }
+        #expect(visited == ["decideOld", "decideNew", "unreadOld", "unreadNew", "running", "idle", "decideOld"])
+
+        // An unread task you open turns read and leaves the queue: the walk goes
+        // on to the next unread one, not back to the 🔴 one at the top.
+        var queue = tasks
+        last = nil
+        showing = "decideOld"
+        visited = []
+        for _ in 0..<4 {
+            let next = AttentionQueue.next(after: last, showing: showing, in: queue)!
+            visited.append(next.id)
+            last = next
+            showing = next.id
+            if next.level == .unread { queue.removeAll { $0.id == next.id } }
+        }
+        #expect(visited == ["decideNew", "unreadOld", "unreadNew", "running"])
+
+        let gone = task("gone", .unread, 3)
+        #expect(AttentionQueue.next(after: gone, showing: nil, in: tasks)?.id == "unreadNew")
+        #expect(AttentionQueue.next(after: task("last", .background, 9), showing: nil, in: tasks)?.id == "decideOld")
+        #expect(AttentionQueue.next(after: nil, showing: "only", in: [task("only", .unread, 0)]) == nil)
+        #expect(AttentionQueue.next(after: nil, showing: nil, in: []) == nil)
+    }
+
+    @Test func statusLightKeepsRecentSessionsThatWantYou() {
+        let now = Date(timeIntervalSince1970: 100_000)
+        let files: [(name: String, firstLine: String, modified: Date)] = [
+            ("a", "needs", now.addingTimeInterval(-60)),
+            ("b", "done", now.addingTimeInterval(-11 * 3600)),
+            ("c", "working", now.addingTimeInterval(-13 * 3600)),  // stopped long ago without saying so
+            ("d", "waiting", now),
+            ("e", "read", now),
+            ("f", "ended", now),
+            ("g.81965", "needs", now),  // a write the hook never moved into place
+        ]
+        let tasks = StatusLight.tasks(files: files, now: now)
+        #expect(tasks.map(\.id) == ["a", "b", "d"])
+        #expect(tasks.map(\.level) == [.needsDecision, .unread, .background])
+        #expect(tasks.first?.since == now.addingTimeInterval(-60))
+    }
+
+    @Test func claudeLogAndLinkNameTheSession() {
+        let log = """
+        2026-12-14 11:28:18 [info] [CCD] LocalSessions.setFocusedSession: sessionId=local_aaa-1
+        2026-12-14 11:28:44 [info] [CCD] LocalSessions.setFocusedSession: sessionId=local_bbb-2
+        2026-12-14 11:28:45 [info] something else
+        """
+        #expect(ClaudeLink.lastFocusedSession(inLog: log) == "local_bbb-2")
+        #expect(ClaudeLink.lastFocusedSession(inLog: "nothing here") == nil)
+        #expect(ClaudeLink.continueURL(session: "local_bbb-2").absoluteString
+            == "claude://code/continue?session=local_bbb-2")
+        #expect(ClaudeLink.continueURL(session: nil).absoluteString == "claude://code/continue?session=last")
+    }
+
+    @Test func homeAndMenuKeysOpenClaudeSessions() {
+        KeyboardInjector.lastAttentionJump = [:]
+        var urls: [String] = []
+        var showing: String? = "local_last"
+        var tasks = [
+            AttentionTask(id: "local_unread", level: .unread, since: Date(timeIntervalSince1970: 1)),
+            AttentionTask(id: "local_decide", level: .needsDecision, since: Date(timeIntervalSince1970: 2)),
+        ]
+        let press = { (action: ButtonAction) in
+            _ = KeyboardInjector.send(
+                action,
+                frontmostBundleIdentifier: { "com.apple.finder" },
+                accessibilityTrusted: { false },
+                screen: ScreenControl(screenUnavailable: { false }, curtainShown: { false }, perform: { _ in }),
+                attention: AttentionControl(claudeTasks: { tasks }, claudeShowing: { showing }),
+                urlOpener: { urls.append($0.absoluteString); showing = $0.query?.components(separatedBy: "=").last; return true }
+            )
+        }
+        let link = { (session: String) in "claude://code/continue?session=\(session)" }
+
+        press(.openClaudeLastSession)
+        press(.nextAttentionTask)
+        press(.nextAttentionTask)
+        press(.nextAttentionTask)
+        tasks = []
+        press(.nextAttentionTask)
+        showing = nil
+        press(.openClaudeLastSession)
+        #expect(urls == [
+            link("local_last"),
+            link("local_decide"), link("local_unread"), link("local_decide"),
+            link("local_decide"),  // nothing wants you: same as 主页
+            link("last"),
+        ])
+        KeyboardInjector.lastAttentionJump = [:]
+    }
+
+    @Test func codexTranscriptTellsWhetherATurnIsRunning() {
+        let modified = Date(timeIntervalSince1970: 5_000)
+        let started = #"{"timestamp":"2026-12-14T19:48:13.795Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started"}}"#
+        let item = #"{"timestamp":"2026-12-14T19:50:00.000Z","type":"response_item","payload":{"type":"message"}}"#
+        let complete = #"{"timestamp":"2026-12-14T19:58:06.059Z","type":"event_msg","payload":{"type":"task_complete"}}"#
+        let aborted = #"{"timestamp":"2026-12-14T19:59:00.000Z","type":"event_msg","payload":{"type":"turn_aborted"}}"#
+        let tail = { (lines: [String]) in lines.joined(separator: "\n") + "\n" }
+        let startTime = ISO8601DateFormatter().date(from: "2026-12-14T19:48:13Z")!.addingTimeInterval(0.795)
+
+        let running = CodexThreads.runningSince(transcriptTail: tail([complete, started, item]), modified: modified)
+        #expect(abs((running ?? .distantPast).timeIntervalSince(startTime)) < 0.001)
+        #expect(CodexThreads.runningSince(transcriptTail: tail([started, item, complete]), modified: modified) == nil)
+        #expect(CodexThreads.runningSince(transcriptTail: tail([started, item, aborted]), modified: modified) == nil)
+        // A tail cut inside one long turn still writing: running since the file last changed.
+        #expect(CodexThreads.runningSince(transcriptTail: tail([item, item]), modified: modified) == modified)
+        #expect(CodexThreads.threadURL("01a27619-2109").absoluteString == "codex://threads/01a27619-2109")
+    }
+
+    @Test func menuKeyFollowsTheFrontApp() {
+        KeyboardInjector.lastAttentionJump = [:]
+        var urls: [String] = []
+        var dumped: [String] = []
+        var codexTasks = [
+            AttentionTask(id: "thread-running", level: .working, since: Date(timeIntervalSince1970: 1)),
+            AttentionTask(id: "thread-unread", level: .unread, since: Date(timeIntervalSince1970: 2)),
+        ]
+        var grokJumps = 0
+        var dumping = true
+        let attention = AttentionControl(
+            claudeTasks: { [AttentionTask(id: "local_claude", level: .needsDecision, since: Date())] },
+            claudeShowing: { "local_shown" },
+            codexTasks: { codexTasks },
+            grokJump: { grokJumps += 1; return true },
+            dumpSidebar: { app in
+                guard dumping, app == PresetApplication.grokBot.bundleIdentifier else { return false }
+                dumped.append(app)
+                return true
+            }
+        )
+        let press = { (action: ButtonAction, front: String) in
+            _ = KeyboardInjector.send(
+                action,
+                frontmostBundleIdentifier: { front },
+                accessibilityTrusted: { false },
+                screen: ScreenControl(screenUnavailable: { false }, curtainShown: { false }, perform: { _ in }),
+                attention: attention,
+                urlOpener: { urls.append($0.absoluteString); return true }
+            )
+        }
+        let codex = PresetApplication.codex.bundleIdentifier
+        press(.nextAttentionTask, codex)
+        press(.nextAttentionTask, codex)
+        press(.nextAttentionTask, PresetApplication.grokBot.bundleIdentifier)
+        press(.nextAttentionTask, PresetApplication.doubaoWork.bundleIdentifier)
+        press(.openClaudeLastSession, codex)  // 主页 always goes to Claude
+        codexTasks = []
+        press(.nextAttentionTask, codex)  // nothing wants you in Codex: stay
+        #expect(urls == [
+            "codex://threads/thread-unread", "codex://threads/thread-running",
+            "claude://code/continue?session=local_claude",
+            "claude://code/continue?session=local_shown",
+        ])
+        #expect(dumped == [PresetApplication.grokBot.bundleIdentifier])
+        #expect(grokJumps == 0)
+        dumping = false  // the debug setting off: 菜单 in Grok walks its bots
+        press(.nextAttentionTask, PresetApplication.grokBot.bundleIdentifier)
+        #expect(grokJumps == 1)
+        #expect(urls.count == 4)
+        KeyboardInjector.lastAttentionJump = [:]
+    }
+
+    @Test func grokSidebarLabelsTellWhatEachBotWants() {
+        #expect(GrokSidebar.level(label: "Grok Bot, Main Bot, Unread activity") == .unread)
+        #expect(GrokSidebar.level(label: "医疗bot, Needs attention, Working") == .needsDecision)
+        #expect(GrokSidebar.level(label: "e-mail, Unread activity, Working") == .unread)
+        #expect(GrokSidebar.level(label: "车车bot, Working") == .working)
+        #expect(GrokSidebar.level(label: "Grok Bot, Main Bot") == nil)
+        #expect(GrokSidebar.level(label: "Working") == nil)  // a bot named Working, nothing to say
+        #expect(GrokSidebar.name(label: "Grok Bot, Main Bot, Unread activity") == "Grok Bot")
+
+        let tasks = GrokSidebar.tasks(labels: [
+            "Grok Bot, Main Bot, Unread activity",
+            "医疗bot, Working",
+            "e-mail",
+            "车车bot, Unread activity",
+            "法律bot, Needs attention",
+        ])
+        // Lower rows have waited longer: oldest first within each level.
+        #expect(AttentionQueue.ordered(tasks).map(\.id) == ["法律bot", "车车bot", "Grok Bot", "医疗bot"])
+    }
+
     @Test func scrollActionsPostNativeWheelDeltas() {
         var deltas: [Int32] = []
 

@@ -310,6 +310,187 @@ enum AIAppCycle {
     }
 }
 
+/// Local addition: what a press of a screen key does. `screenUnavailable`
+/// means the displays are asleep, woke in the last moment (the press itself
+/// may have woken them), or sit behind the lock screen: then any screen key
+/// only wakes the displays, so a press meant to wake never blacks them out.
+enum ScreenKeyStep: Equatable {
+    case wakeDisplays
+    case showCurtain
+    case liftCurtain
+    case sleepDisplays
+
+    static func next(
+        for action: ButtonAction,
+        screenUnavailable: Bool,
+        curtainShown: Bool
+    ) -> ScreenKeyStep? {
+        switch action {
+        case .toggleScreenCurtain:
+            if screenUnavailable { return .wakeDisplays }
+            return curtainShown ? .liftCurtain : .showCurtain
+        case .toggleDisplaySleep:
+            return screenUnavailable ? .wakeDisplays : .sleepDisplays
+        default:
+            return nil
+        }
+    }
+}
+
+/// Local addition: how much a task wants you, most urgent first: 🔴 waiting
+/// for your decision, ℹ️ finished but unread, 🟡 running, 🔵 turn over with
+/// background work still running.
+enum AttentionLevel: Int, Comparable {
+    case needsDecision
+    case unread
+    case working
+    case background
+
+    static func < (lhs: AttentionLevel, rhs: AttentionLevel) -> Bool { lhs.rawValue < rhs.rawValue }
+
+    /// The state names on the first line of a status-light file
+    /// (~/.claude/status-light/hook.sh). read, stopped and ended want nothing.
+    init?(statusLight state: String) {
+        switch state {
+        case "needs": self = .needsDecision
+        case "done": self = .unread
+        case "working": self = .working
+        case "waiting": self = .background
+        default: return nil
+        }
+    }
+}
+
+struct AttentionTask: Equatable {
+    let id: String
+    let level: AttentionLevel
+    /// When the task entered its level.
+    let since: Date
+}
+
+enum AttentionQueue {
+    /// Most urgent level first; within a level, the one waiting longest first.
+    static func ordered(_ tasks: [AttentionTask]) -> [AttentionTask] {
+        tasks.sorted(by: precedes)
+    }
+
+    private static func precedes(_ a: AttentionTask, _ b: AttentionTask) -> Bool {
+        (a.level, a.since, a.id) < (b.level, b.since, b.id)
+    }
+
+    /// The task queued after the one jumped to last, wrapping around, so presses
+    /// in a row walk the whole queue. It goes by where that task stood rather
+    /// than by finding it again: an unread task you open turns read and leaves
+    /// the queue, and an opened 🔴 task stays first until you answer, so
+    /// restarting from the top would bounce back to it. The task on screen is skipped.
+    static func next(after last: AttentionTask?, showing: String?, in tasks: [AttentionTask]) -> AttentionTask? {
+        let queue = ordered(tasks)
+        let start = last.map { last in queue.firstIndex { precedes(last, $0) } ?? queue.count } ?? 0
+        return (0..<queue.count).map { queue[(start + $0) % queue.count] }.first { $0.id != showing }
+    }
+}
+
+/// Claude Code sessions as the status light records them: one file per
+/// session, named by its Claude Code session id, state on the first line,
+/// modified when the state last changed.
+enum StatusLight {
+    /// Older files are sessions that stopped without saying so (the status
+    /// dots on titles use the same window).
+    static let window: TimeInterval = 12 * 3600
+
+    static func tasks(
+        files: [(name: String, firstLine: String, modified: Date)],
+        now: Date
+    ) -> [AttentionTask] {
+        files.compactMap { file in
+            // name.<pid> is a write the hook never finished moving into place.
+            guard !file.name.contains("."),
+                  now.timeIntervalSince(file.modified) <= window,
+                  let level = AttentionLevel(statusLight: file.firstLine)
+            else { return nil }
+            return AttentionTask(id: file.name, level: level, since: file.modified)
+        }
+    }
+}
+
+/// Codex threads, from its state database (~/.codex/state_5.sqlite) and each
+/// thread's transcript. Codex records no decision waiting for you, so its
+/// threads are unread or running.
+enum CodexThreads {
+    static let startMarker = "\"type\":\"task_started\""
+    static let endMarkers = ["\"type\":\"task_complete\"", "\"type\":\"turn_aborted\""]
+
+    /// A turn is running when its transcript's last turn marker is a start.
+    /// Ended turns write their end as the last line, so a transcript tail with
+    /// no marker at all is a turn still writing. Returns when it started, or nil.
+    static func runningSince(transcriptTail tail: String, modified: Date) -> Date? {
+        let lastEnd = endMarkers.compactMap { tail.range(of: $0, options: .backwards)?.lowerBound }.max()
+        guard let start = tail.range(of: startMarker, options: .backwards) else {
+            return lastEnd == nil ? modified : nil
+        }
+        if let lastEnd, lastEnd > start.lowerBound { return nil }
+        let lineStart = tail[..<start.lowerBound].lastIndex(of: "\n").map { tail.index(after: $0) } ?? tail.startIndex
+        return timestamp(in: tail[lineStart...]) ?? modified
+    }
+
+    private static func timestamp(in line: Substring) -> Date? {
+        guard let key = line.range(of: "\"timestamp\":\"") else { return nil }
+        let value = line[key.upperBound...].prefix { $0 != "\"" }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: String(value))
+    }
+
+    static func threadURL(_ id: String) -> URL {
+        URL(string: "codex://threads/\(id)")!
+    }
+}
+
+/// Grok Bot's sidebar: each bot is a button labelled
+/// "<name>[, Main Bot][, Needs attention | Unread activity][, Working]"
+/// (Grok Bot 1.11, English). The list keeps the latest activity on top.
+enum GrokSidebar {
+    static func level(label: String) -> AttentionLevel? {
+        let states = label.components(separatedBy: ", ").dropFirst()
+        if states.contains("Needs attention") { return .needsDecision }
+        if states.contains("Unread activity") { return .unread }
+        if states.contains("Working") { return .working }
+        return nil
+    }
+
+    static func name(label: String) -> String {
+        label.components(separatedBy: ", ")[0]
+    }
+
+    /// Rows top to bottom. A lower row has waited longer, so it gets the earlier time.
+    static func tasks(labels: [String]) -> [AttentionTask] {
+        labels.enumerated().compactMap { index, label in
+            level(label: label).map {
+                AttentionTask(id: name(label: label), level: $0, since: Date(timeIntervalSince1970: -Double(index)))
+            }
+        }
+    }
+}
+
+enum ClaudeLink {
+    static let focusMarker = "setFocusedSession: sessionId="
+
+    /// The session you last opened in Claude, from its main.log.
+    static func lastFocusedSession(inLog text: String) -> String? {
+        guard let marker = text.range(of: focusMarker, options: .backwards) else { return nil }
+        let id = text[marker.upperBound...].prefix { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+        return id.isEmpty ? nil : String(id)
+    }
+
+    /// Claude opens a desktop session (local_…) given here, or with "last"
+    /// the one with the latest activity.
+    static func continueURL(session: String?) -> URL {
+        var components = URLComponents(string: "claude://code/continue")!
+        components.queryItems = [URLQueryItem(name: "session", value: session ?? "last")]
+        return components.url!
+    }
+}
+
 enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     case disabled
     case escape
@@ -350,6 +531,10 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     case openZed
     case openDoubaoWork
     case openGrokBot
+    case toggleScreenCurtain
+    case toggleDisplaySleep
+    case openClaudeLastSession
+    case nextAttentionTask
 
     var id: String { rawValue }
 
@@ -394,6 +579,10 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
         case .openZed: return "打开 Zed"
         case .openDoubaoWork: return "打开豆包工作"
         case .openGrokBot: return "打开 Grok Bot"
+        case .toggleScreenCurtain: return "黑幕（再按撤掉）"
+        case .toggleDisplaySleep: return "关屏幕（再按唤醒）"
+        case .openClaudeLastSession: return "回到 Claude 最后用的会话"
+        case .nextAttentionTask: return "下一个要我关注的任务"
         }
     }
 
@@ -421,7 +610,19 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     }
 
     var allowsRepeat: Bool {
-        presetApplication == nil && self != .cyclePreset && self != .cycleAIApps
+        presetApplication == nil && !Self.singleShotActions.contains(self)
+    }
+
+    private static let singleShotActions: Set<ButtonAction> = [
+        .cyclePreset, .cycleAIApps, .toggleScreenCurtain, .toggleDisplaySleep, .openClaudeLastSession,
+        .nextAttentionTask,
+    ]
+
+    /// The screen keys are the only actions that work while the curtain is
+    /// up; every other remote action is dropped so nothing reaches an app
+    /// hidden behind the black.
+    var isScreenKey: Bool {
+        self == .toggleScreenCurtain || self == .toggleDisplaySleep
     }
 
     static func pickerActions(

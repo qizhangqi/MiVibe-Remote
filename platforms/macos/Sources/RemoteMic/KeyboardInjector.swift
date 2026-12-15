@@ -142,6 +142,11 @@ enum KeyboardInjector {
         )
     }
 
+    /// Claude's own link for "Sessions Waiting for You" (its Dock menu uses
+    /// it): opens a session that is waiting for the user, else a new one.
+    /// The task the 菜单 key jumped to last in each app, so the next press moves past it.
+    static var lastAttentionJump: [String: AttentionTask] = [:]
+
     @discardableResult
     static func send(
         _ action: ButtonAction,
@@ -172,9 +177,39 @@ enum KeyboardInjector {
         },
         scrollPoster: ScrollPoster = {
             postScrollWheel(delta: $0)
-        }
+        },
+        screen: ScreenControl = .live,
+        attention: AttentionControl = .live,
+        urlOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     ) -> Bool {
         guard action != .disabled else { return true }
+        if action.isScreenKey {
+            if let step = ScreenKeyStep.next(
+                for: action,
+                screenUnavailable: screen.screenUnavailable(),
+                curtainShown: screen.curtainShown()
+            ) {
+                screen.perform(step)
+            }
+            return true
+        }
+        if screen.curtainShown() {
+            AppLogger.shared.write("SCREEN CURTAIN ignored action=\(action.rawValue)")
+            return true
+        }
+        if action == .openClaudeLastSession || action == .nextAttentionTask {
+            let frontmost = action == .nextAttentionTask ? frontmostBundleIdentifier() : nil
+            if frontmost == PresetApplication.codex.bundleIdentifier {
+                openCodexThread(attention: attention, urlOpener: urlOpener)
+            } else if let frontmost, attention.dumpSidebar(frontmost) {
+                AppLogger.shared.write("SIDEBAR DUMP requested app=\(frontmost)")
+            } else if frontmost == PresetApplication.grokBot.bundleIdentifier, attention.grokJump() {
+                // Logged by the navigator once the press has run.
+            } else {
+                openClaudeSession(for: action, attention: attention, urlOpener: urlOpener)
+            }
+            return true
+        }
         if action == .cycleAIApps {
             let frontmost = frontmostBundleIdentifier()
             guard let application = AIAppCycle.next(
@@ -261,10 +296,51 @@ enum KeyboardInjector {
             )
         case .cyclePreset, .cycleAIApps, .openRemoteMic, .openCodex, .openWorkBuddy, .openClaude, .openCmux, .openWeChat,
              .openCursor, .openXcode, .openSlack, .openWeCom, .openNeteaseMusic, .openChrome, .openChromeBeta, .openSafari,
-             .openZed, .openDoubaoWork, .openGrokBot:
+             .openZed, .openDoubaoWork, .openGrokBot, .toggleScreenCurtain, .toggleDisplaySleep,
+             .openClaudeLastSession, .nextAttentionTask:
             break
         }
         return true
+    }
+
+    /// 主页 brings Claude up on the session you last opened; 菜单 jumps to the
+    /// next Claude session that wants you, or does what 主页 does when none does.
+    private static func openClaudeSession(
+        for action: ButtonAction,
+        attention: AttentionControl,
+        urlOpener: (URL) -> Bool
+    ) {
+        let showing = attention.claudeShowing()
+        var target = showing
+        var note = ""
+        if action == .nextAttentionTask {
+            let tasks = attention.claudeTasks()
+            if let task = AttentionQueue.next(after: lastAttentionJump["claude"], showing: showing, in: tasks) {
+                lastAttentionJump["claude"] = task
+                target = task.id
+                note = " level=\(task.level) waiting=\(tasks.count)"
+            } else {
+                note = " none_waiting waiting=\(tasks.count)"
+            }
+        }
+        let url = ClaudeLink.continueURL(session: target)
+        let opened = urlOpener(url)
+        AppLogger.shared.write(
+            "CLAUDE SESSION action=\(action.rawValue) showing=\(showing ?? "none") open=\(target ?? "last")\(note) opened=\(opened)"
+        )
+    }
+
+    /// 菜单 while Codex is in front walks Codex's own threads; with none
+    /// wanting you it stays put.
+    private static func openCodexThread(attention: AttentionControl, urlOpener: (URL) -> Bool) {
+        let tasks = attention.codexTasks()
+        guard let task = AttentionQueue.next(after: lastAttentionJump["codex"], showing: nil, in: tasks) else {
+            AppLogger.shared.write("CODEX THREAD none_waiting")
+            return
+        }
+        lastAttentionJump["codex"] = task
+        let opened = urlOpener(CodexThreads.threadURL(task.id))
+        AppLogger.shared.write("CODEX THREAD open=\(task.id) level=\(task.level) waiting=\(tasks.count) opened=\(opened)")
     }
 
     private static func open(
