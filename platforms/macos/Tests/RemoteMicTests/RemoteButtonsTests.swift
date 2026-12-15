@@ -318,7 +318,7 @@ struct RemoteButtonsTests {
     }
 
     @Test func homeAndMenuKeysOpenClaudeSessions() {
-        KeyboardInjector.lastAttentionJump = nil
+        KeyboardInjector.lastAttentionJump = [:]
         var urls: [String] = []
         var showing: String? = "local_last"
         var tasks = [
@@ -328,6 +328,7 @@ struct RemoteButtonsTests {
         let press = { (action: ButtonAction) in
             _ = KeyboardInjector.send(
                 action,
+                frontmostBundleIdentifier: { "com.apple.finder" },
                 accessibilityTrusted: { false },
                 screen: ScreenControl(screenUnavailable: { false }, curtainShown: { false }, perform: { _ in }),
                 attention: AttentionControl(claudeTasks: { tasks }, claudeShowing: { showing }),
@@ -350,7 +351,98 @@ struct RemoteButtonsTests {
             link("local_decide"),  // nothing wants you: same as 主页
             link("last"),
         ])
-        KeyboardInjector.lastAttentionJump = nil
+        KeyboardInjector.lastAttentionJump = [:]
+    }
+
+    @Test func codexTranscriptTellsWhetherATurnIsRunning() {
+        let modified = Date(timeIntervalSince1970: 5_000)
+        let started = #"{"timestamp":"2026-12-14T19:48:13.795Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started"}}"#
+        let item = #"{"timestamp":"2026-12-14T19:50:00.000Z","type":"response_item","payload":{"type":"message"}}"#
+        let complete = #"{"timestamp":"2026-12-14T19:58:06.059Z","type":"event_msg","payload":{"type":"task_complete"}}"#
+        let aborted = #"{"timestamp":"2026-12-14T19:59:00.000Z","type":"event_msg","payload":{"type":"turn_aborted"}}"#
+        let tail = { (lines: [String]) in lines.joined(separator: "\n") + "\n" }
+        let startTime = ISO8601DateFormatter().date(from: "2026-12-14T19:48:13Z")!.addingTimeInterval(0.795)
+
+        let running = CodexThreads.runningSince(transcriptTail: tail([complete, started, item]), modified: modified)
+        #expect(abs((running ?? .distantPast).timeIntervalSince(startTime)) < 0.001)
+        #expect(CodexThreads.runningSince(transcriptTail: tail([started, item, complete]), modified: modified) == nil)
+        #expect(CodexThreads.runningSince(transcriptTail: tail([started, item, aborted]), modified: modified) == nil)
+        // A tail cut inside one long turn still writing: running since the file last changed.
+        #expect(CodexThreads.runningSince(transcriptTail: tail([item, item]), modified: modified) == modified)
+        #expect(CodexThreads.threadURL("01a27619-2109").absoluteString == "codex://threads/01a27619-2109")
+    }
+
+    @Test func menuKeyFollowsTheFrontApp() {
+        KeyboardInjector.lastAttentionJump = [:]
+        var urls: [String] = []
+        var dumped: [String] = []
+        var codexTasks = [
+            AttentionTask(id: "thread-running", level: .working, since: Date(timeIntervalSince1970: 1)),
+            AttentionTask(id: "thread-unread", level: .unread, since: Date(timeIntervalSince1970: 2)),
+        ]
+        var grokJumps = 0
+        var dumping = true
+        let attention = AttentionControl(
+            claudeTasks: { [AttentionTask(id: "local_claude", level: .needsDecision, since: Date())] },
+            claudeShowing: { "local_shown" },
+            codexTasks: { codexTasks },
+            grokJump: { grokJumps += 1; return true },
+            dumpSidebar: { app in
+                guard dumping, app == PresetApplication.grokBot.bundleIdentifier else { return false }
+                dumped.append(app)
+                return true
+            }
+        )
+        let press = { (action: ButtonAction, front: String) in
+            _ = KeyboardInjector.send(
+                action,
+                frontmostBundleIdentifier: { front },
+                accessibilityTrusted: { false },
+                screen: ScreenControl(screenUnavailable: { false }, curtainShown: { false }, perform: { _ in }),
+                attention: attention,
+                urlOpener: { urls.append($0.absoluteString); return true }
+            )
+        }
+        let codex = PresetApplication.codex.bundleIdentifier
+        press(.nextAttentionTask, codex)
+        press(.nextAttentionTask, codex)
+        press(.nextAttentionTask, PresetApplication.grokBot.bundleIdentifier)
+        press(.nextAttentionTask, PresetApplication.doubaoWork.bundleIdentifier)
+        press(.openClaudeLastSession, codex)  // 主页 always goes to Claude
+        codexTasks = []
+        press(.nextAttentionTask, codex)  // nothing wants you in Codex: stay
+        #expect(urls == [
+            "codex://threads/thread-unread", "codex://threads/thread-running",
+            "claude://code/continue?session=local_claude",
+            "claude://code/continue?session=local_shown",
+        ])
+        #expect(dumped == [PresetApplication.grokBot.bundleIdentifier])
+        #expect(grokJumps == 0)
+        dumping = false  // the debug setting off: 菜单 in Grok walks its bots
+        press(.nextAttentionTask, PresetApplication.grokBot.bundleIdentifier)
+        #expect(grokJumps == 1)
+        #expect(urls.count == 4)
+        KeyboardInjector.lastAttentionJump = [:]
+    }
+
+    @Test func grokSidebarLabelsTellWhatEachBotWants() {
+        #expect(GrokSidebar.level(label: "Grok Bot, Main Bot, Unread activity") == .unread)
+        #expect(GrokSidebar.level(label: "医疗bot, Needs attention, Working") == .needsDecision)
+        #expect(GrokSidebar.level(label: "e-mail, Unread activity, Working") == .unread)
+        #expect(GrokSidebar.level(label: "车车bot, Working") == .working)
+        #expect(GrokSidebar.level(label: "Grok Bot, Main Bot") == nil)
+        #expect(GrokSidebar.level(label: "Working") == nil)  // a bot named Working, nothing to say
+        #expect(GrokSidebar.name(label: "Grok Bot, Main Bot, Unread activity") == "Grok Bot")
+
+        let tasks = GrokSidebar.tasks(labels: [
+            "Grok Bot, Main Bot, Unread activity",
+            "医疗bot, Working",
+            "e-mail",
+            "车车bot, Unread activity",
+            "法律bot, Needs attention",
+        ])
+        // Lower rows have waited longer: oldest first within each level.
+        #expect(AttentionQueue.ordered(tasks).map(\.id) == ["法律bot", "车车bot", "Grok Bot", "医疗bot"])
     }
 
     @Test func scrollActionsPostNativeWheelDeltas() {

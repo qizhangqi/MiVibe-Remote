@@ -413,6 +413,65 @@ enum StatusLight {
     }
 }
 
+/// Codex threads, from its state database (~/.codex/state_5.sqlite) and each
+/// thread's transcript. Codex records no decision waiting for you, so its
+/// threads are unread or running.
+enum CodexThreads {
+    static let startMarker = "\"type\":\"task_started\""
+    static let endMarkers = ["\"type\":\"task_complete\"", "\"type\":\"turn_aborted\""]
+
+    /// A turn is running when its transcript's last turn marker is a start.
+    /// Ended turns write their end as the last line, so a transcript tail with
+    /// no marker at all is a turn still writing. Returns when it started, or nil.
+    static func runningSince(transcriptTail tail: String, modified: Date) -> Date? {
+        let lastEnd = endMarkers.compactMap { tail.range(of: $0, options: .backwards)?.lowerBound }.max()
+        guard let start = tail.range(of: startMarker, options: .backwards) else {
+            return lastEnd == nil ? modified : nil
+        }
+        if let lastEnd, lastEnd > start.lowerBound { return nil }
+        let lineStart = tail[..<start.lowerBound].lastIndex(of: "\n").map { tail.index(after: $0) } ?? tail.startIndex
+        return timestamp(in: tail[lineStart...]) ?? modified
+    }
+
+    private static func timestamp(in line: Substring) -> Date? {
+        guard let key = line.range(of: "\"timestamp\":\"") else { return nil }
+        let value = line[key.upperBound...].prefix { $0 != "\"" }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: String(value))
+    }
+
+    static func threadURL(_ id: String) -> URL {
+        URL(string: "codex://threads/\(id)")!
+    }
+}
+
+/// Grok Bot's sidebar: each bot is a button labelled
+/// "<name>[, Main Bot][, Needs attention | Unread activity][, Working]"
+/// (Grok Bot 1.11, English). The list keeps the latest activity on top.
+enum GrokSidebar {
+    static func level(label: String) -> AttentionLevel? {
+        let states = label.components(separatedBy: ", ").dropFirst()
+        if states.contains("Needs attention") { return .needsDecision }
+        if states.contains("Unread activity") { return .unread }
+        if states.contains("Working") { return .working }
+        return nil
+    }
+
+    static func name(label: String) -> String {
+        label.components(separatedBy: ", ")[0]
+    }
+
+    /// Rows top to bottom. A lower row has waited longer, so it gets the earlier time.
+    static func tasks(labels: [String]) -> [AttentionTask] {
+        labels.enumerated().compactMap { index, label in
+            level(label: label).map {
+                AttentionTask(id: name(label: label), level: $0, since: Date(timeIntervalSince1970: -Double(index)))
+            }
+        }
+    }
+}
+
 enum ClaudeLink {
     static let focusMarker = "setFocusedSession: sessionId="
 

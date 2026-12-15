@@ -144,8 +144,8 @@ enum KeyboardInjector {
 
     /// Claude's own link for "Sessions Waiting for You" (its Dock menu uses
     /// it): opens a session that is waiting for the user, else a new one.
-    /// The task the 菜单 key jumped to last, so the next press moves past it.
-    static var lastAttentionJump: AttentionTask?
+    /// The task the 菜单 key jumped to last in each app, so the next press moves past it.
+    static var lastAttentionJump: [String: AttentionTask] = [:]
 
     @discardableResult
     static func send(
@@ -198,7 +198,16 @@ enum KeyboardInjector {
             return true
         }
         if action == .openClaudeLastSession || action == .nextAttentionTask {
-            openClaudeSession(for: action, attention: attention, urlOpener: urlOpener)
+            let frontmost = action == .nextAttentionTask ? frontmostBundleIdentifier() : nil
+            if frontmost == PresetApplication.codex.bundleIdentifier {
+                openCodexThread(attention: attention, urlOpener: urlOpener)
+            } else if let frontmost, attention.dumpSidebar(frontmost) {
+                AppLogger.shared.write("SIDEBAR DUMP requested app=\(frontmost)")
+            } else if frontmost == PresetApplication.grokBot.bundleIdentifier, attention.grokJump() {
+                // Logged by the navigator once the press has run.
+            } else {
+                openClaudeSession(for: action, attention: attention, urlOpener: urlOpener)
+            }
             return true
         }
         if action == .cycleAIApps {
@@ -306,8 +315,8 @@ enum KeyboardInjector {
         var note = ""
         if action == .nextAttentionTask {
             let tasks = attention.claudeTasks()
-            if let task = AttentionQueue.next(after: lastAttentionJump, showing: showing, in: tasks) {
-                lastAttentionJump = task
+            if let task = AttentionQueue.next(after: lastAttentionJump["claude"], showing: showing, in: tasks) {
+                lastAttentionJump["claude"] = task
                 target = task.id
                 note = " level=\(task.level) waiting=\(tasks.count)"
             } else {
@@ -319,6 +328,19 @@ enum KeyboardInjector {
         AppLogger.shared.write(
             "CLAUDE SESSION action=\(action.rawValue) showing=\(showing ?? "none") open=\(target ?? "last")\(note) opened=\(opened)"
         )
+    }
+
+    /// 菜单 while Codex is in front walks Codex's own threads; with none
+    /// wanting you it stays put.
+    private static func openCodexThread(attention: AttentionControl, urlOpener: (URL) -> Bool) {
+        let tasks = attention.codexTasks()
+        guard let task = AttentionQueue.next(after: lastAttentionJump["codex"], showing: nil, in: tasks) else {
+            AppLogger.shared.write("CODEX THREAD none_waiting")
+            return
+        }
+        lastAttentionJump["codex"] = task
+        let opened = urlOpener(CodexThreads.threadURL(task.id))
+        AppLogger.shared.write("CODEX THREAD open=\(task.id) level=\(task.level) waiting=\(tasks.count) opened=\(opened)")
     }
 
     private static func open(

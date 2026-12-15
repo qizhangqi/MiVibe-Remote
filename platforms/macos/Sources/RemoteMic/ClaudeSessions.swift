@@ -1,16 +1,25 @@
 import Foundation
 
 /// Local addition: what the 主页 and 菜单 keys need to know about Claude's
-/// sessions. Tests swap in fixed answers.
+/// sessions and Codex's threads. Tests swap in fixed answers.
 struct AttentionControl {
     /// Claude sessions that want you, by desktop session id (local_…).
     var claudeTasks: () -> [AttentionTask]
     /// The desktop session you last opened in Claude.
     var claudeShowing: () -> String?
+    /// Codex threads that want you, by thread id.
+    var codexTasks: () -> [AttentionTask] = { [] }
+    /// Presses the next Grok bot that wants you; false when Grok is not running.
+    var grokJump: () -> Bool = { false }
+    /// Writes the front app's sidebar to a file when the debug setting is on.
+    var dumpSidebar: (String) -> Bool = { _ in false }
 
     static let live = AttentionControl(
         claudeTasks: { ClaudeSessions.attentionTasks() },
-        claudeShowing: { ClaudeSessions.lastFocused() }
+        claudeShowing: { ClaudeSessions.lastFocused() },
+        codexTasks: { CodexSessions.attentionTasks() },
+        grokJump: { SidebarNavigator.jumpToNextGrokTask() },
+        dumpSidebar: { SidebarNavigator.dumpSidebar(bundleIdentifier: $0) }
     )
 }
 
